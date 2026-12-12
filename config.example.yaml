@@ -1,0 +1,38 @@
+# Paths are relative to this config file. FTP server setup is external.
+workspace: ./ftp_folder
+output: ./.reowork
+model: yolo26s.pt
+# Larger inputs preserve detail on distant objects; also used for video tracking.
+inference_size: 1280
+confidence: 0.35
+device: cpu
+reference_mode: previous
+# reference_image: ./workspace/reference.jpg
+stable_seconds: 3
+pixel_threshold: 35
+min_motion_area: 150
+movement_pixels: 12
+match_distance_ratio: 0.2
+watch_enabled: false
+# Initial default; the saved web-app preference takes precedence after a toggle.
+analyze_videos: true
+# Daily cleanup keeps the last 48 hours of FTP pictures and analysis outputs.
+# Preserves Gmail downloads, original videos, masks, settings and credentials.
+retention_enabled: true
+# Localhost by default. LAN example: listen_host: 0.0.0.0
+# Set allowed_hosts to this computer's LAN IP/DNS names (no scheme or port).
+# ["*"] accepts any Host header; use only behind a trusted-network firewall.
+listen_host: 127.0.0.1
+allowed_hosts: []
+
+# Optional Gmail source. Authorization is a separate, local browser step.
+gmail:
+  enabled: false
+  label: CameraUploads
+  # sender: camera@example.com
+  # client_secret: ./.reowork/secrets/gmail-client.json
+  poll_seconds: 60
+  process_existing: false
+  # IRREVERSIBLE: enable only after checking a keep-email trial.
+  permanent_delete: false
+  max_attachment_mb: 50
