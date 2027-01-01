@@ -11,6 +11,7 @@ import { SourceSettings } from "./SourceSettings";
 import { CameraProfiles } from "./CameraProfiles";
 import { HealthStatus } from "./HealthStatus";
 import { ImageViewer } from "./ImageViewer";
+import { ObjectSearch } from "./ObjectSearch";
 import { useUrlState } from "./useUrlState";
 import { usePolling } from "./usePolling";
 
@@ -24,18 +25,26 @@ function savedTheme() {
   } catch { return "system"; }
 }
 
-function Media({ path, video, annotated = false }: {
-  path: string; video: boolean; annotated?: boolean;
+function Media({ path, video, annotated = false, offset }: {
+  path: string; video: boolean; annotated?: boolean; offset?: number;
 }) {
   const [failed, setFailed] = useState(false);
+  const player = useRef<HTMLVideoElement>(null);
   useEffect(() => setFailed(false), [path]);
+  useEffect(() => {
+    if (player.current && player.current.readyState >= 1 && offset !== undefined) {
+      player.current.currentTime = offset;
+    }
+  }, [offset]);
   return <div className="media-frame">
     {failed && <p role="alert" className="media-error">
       Unable to preview {annotated ? "this result" : "this source format"}.
       {!annotated && video && " The processed H.264 video will appear when analysis finishes."}
     </p>}
     {video
-      ? <video key={path} src={path} controls playsInline preload="metadata" onError={() => setFailed(true)} />
+      ? <video ref={player} key={path} src={path} controls playsInline preload="metadata"
+          onLoadedMetadata={event => { if (offset !== undefined) event.currentTarget.currentTime = offset; }}
+          onError={() => setFailed(true)} />
       : <img src={path} alt={annotated ? "Analysis with object annotations" : "Selected source"}
           onError={() => setFailed(true)} />}
   </div>;
@@ -79,6 +88,9 @@ function ComparisonDetails({ comparison }: { comparison: NonNullable<Analysis["c
 function Results({ job, selectedSource }: { job: Job; selectedSource?: string }) {
   const { query, update } = useUrlState();
   const snapshotSource = query.get("snapshot") || "";
+  const rawOffset = query.get("video_offset");
+  const offset = rawOffset !== null && Number.isFinite(Number(rawOffset)) && Number(rawOffset) >= 0
+    ? Number(rawOffset) : undefined;
   const setSnapshotSource = (source: string) => update({ snapshot: source });
   const result = job.result;
   const investigation = result?.investigation;
@@ -149,7 +161,7 @@ function Results({ job, selectedSource }: { job: Job; selectedSource?: string })
           poster={artifactUrl(job.id, "lookback-0")} />
       </section>}
     </section>}
-    {job.kind === "video" ? <Media path={artifactUrl(job.id, artifact)} video annotated />
+    {job.kind === "video" ? <Media path={artifactUrl(job.id, artifact)} video annotated offset={offset} />
       : <ImageViewer key={selected?.source || job.source}
         original={mediaUrl(selected?.source || job.source)} annotated={artifactUrl(job.id, artifact)}
         before={step ? mediaUrl(step.reference) : job.reference ? mediaUrl(job.reference) : undefined}
@@ -177,7 +189,7 @@ function Results({ job, selectedSource }: { job: Job; selectedSource?: string })
 
 export function App() {
   const { query, update } = useUrlState();
-  const tab = ["cameras", "history", "library", "settings"].includes(query.get("tab") || "")
+  const tab = ["cameras", "history", "search", "library", "settings"].includes(query.get("tab") || "")
     ? query.get("tab")! : "cameras";
   const libraryOpen = tab === "library";
   const setLibraryOpen = (open: boolean) => update({ tab: open ? "library" : "cameras" });
@@ -391,12 +403,12 @@ export function App() {
     });
   }
 
-  const openHistory = useCallback((item: Job, source?: string) => {
+  const openHistory = useCallback((item: Job, source?: string, offset?: number) => {
     setRequest(null); setJob(item); setAnalysisError(""); setSubmitting(false);
     setOpeningHistory(null);
     setActivitySource(source);
     setHistorySelection(value => value + 1);
-    update({ job: item.id, snapshot: source || "" });
+    update({ job: item.id, snapshot: source || "", video_offset: offset === undefined ? "" : String(offset) });
   }, [update]);
 
   useEffect(() => {
@@ -458,7 +470,7 @@ export function App() {
         <div><h1>ReoWork</h1><span>COURTYARD OBSERVER</span></div>
       </div>
       <nav className="primary-nav" aria-label="Main navigation">
-        {["cameras", "history", "library", "settings"].map(item =>
+        {["cameras", "history", "search", "library", "settings"].map(item =>
           <button key={item} aria-current={tab === item ? "page" : undefined}
             onClick={() => update({ tab: item })}>{item[0].toUpperCase() + item.slice(1)}</button>)}
       </nav>
@@ -579,6 +591,7 @@ export function App() {
             <span>{basename(item.source)}<small>{item.kind} · {item.status}</small></span>
           </button>)}</div>
       </>}
+      {tab === "search" && <ObjectSearch cameras={cameras} onSelect={openHistory} />}
         {maskNotice && <p role="status" className="mask-notice">{maskNotice}</p>}
         {tab === "cameras" && <CameraDashboard onSelect={openHistory} cameras={cameras} onEditMask={editMask}
           onRename={(camera, name) => updateCameraSettings(camera, { name })}

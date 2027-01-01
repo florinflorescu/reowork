@@ -4,6 +4,32 @@ A local courtyard media browser with object detection, two-image change comparis
 and video tracking. Python/FastAPI serves a React UI; YOLO runs on your computer.
 No images are uploaded to a cloud service and there is no face recognition.
 
+## Search recent objects
+
+Open **Search** to find people, animals, vehicles, or a specific detected type
+(for example **dog**, **cat**, or **person**) across cameras. The default includes
+today and the previous two calendar dates in each camera's timezone. Choose a
+camera and inclusive from/through dates to narrow or extend the range. Filters,
+pagination and the selected report survive refresh and browser navigation.
+
+Search reads **already analyzed, retained results**; it never runs the model or
+scans unprocessed files. Existing saved analyses are indexed on upgrade without
+downloading weights. Image results include matching snapshots within multi-image
+reports, not just the last picture. Repeated images show their most recent
+completed analysis, so a newer result without that object suppresses older matches.
+Video results appear once per clip, with object labels and recorded track offsets
+that open the annotated video at the selected time. Invalid/missing frame-rate
+metadata cannot provide reliable offsets. Track IDs are local to a clip, not
+identities across cameras or recordings.
+
+The result cards show camera-local capture time and its provenance. File
+modification time is an estimate, not a confirmed upload or capture time.
+Missing metadata and unavailable previews are indicated; dates cannot recover
+analyses removed by retention. Failed/unprocessed media and object types excluded
+by the original model/profile are not included. A search with no matches does not
+prove the object was absent. Specific types are model labels, not descriptions
+of appearance or identification of a particular person or animal.
+
 ## Start
 
 Source setup requires uv, Python 3.11–3.14 (3.12 recommended), Node.js 20.19+ or 22.12+, and

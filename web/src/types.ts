@@ -184,3 +184,24 @@ export interface CameraDetection {
   timezone?: string;
   detections: { label: string; count: number }[];
 }
+
+export interface ObjectSearchItem {
+  job_id: string;
+  source: string;
+  kind: "image" | "video";
+  camera_id: string | null;
+  captured_at: string;
+  timezone: string;
+  capture_time_source: string;
+  artifact: string | null;
+  artifact_available: boolean;
+  detections: { label: string; count: number }[];
+  offsets: { label: string; start_seconds: number | null; end_seconds: number | null;
+    track_id: number | null }[];
+}
+
+export interface ObjectSearchPage {
+  items: ObjectSearchItem[];
+  next_cursor: string | null;
+  coverage: { indexed_sources: number; unsearchable_sources: number; notes: string[] };
+}
