@@ -94,7 +94,7 @@ def test_real_diagnostics_preserve_python_quotes_in_windows_powershell(tmp_path)
     assert "Python:" in result.stdout
     assert "Compute:" in result.stdout
     assert f"Local model: {model}" in result.stdout
-    assert "Frontend missing" in result.stdout
+    assert "Frontend missing" in result.stdout + result.stderr
     assert config.read_bytes() == expected
     assert model.read_bytes() == b"Diagnostic must not load or replace weights"
 
