@@ -70,6 +70,35 @@ foreach ($file in Get-ChildItem -LiteralPath scripts -Filter *.ps1) {
     assert "ValidateRange" in result.stderr or "range" in result.stderr.lower()
 
 
+def test_real_diagnostics_preserve_python_quotes_in_windows_powershell(tmp_path):
+    root = tmp_path / "Reo Work & safe"
+    scripts = root / "scripts"
+    scripts.mkdir(parents=True)
+    shutil.copyfile(ROOT / "scripts/diagnose-windows.ps1", scripts / "diagnose-windows.ps1")
+    subprocess.run(
+        [sys.executable, "-m", "venv", "--without-pip", str(root / ".venv")],
+        check=True,
+        capture_output=True,
+    )
+    model = root / "offline weights.pt"
+    model.write_bytes(b"Diagnostic must not load or replace weights")
+    config = root / "config.yaml"
+    config.write_text(f"model: '{model.as_posix()}'\nwatch_enabled: false\n")
+    expected = config.read_bytes()
+    result = powershell(
+        "$ErrorActionPreference = 'Stop'\n& '.\\scripts\\diagnose-windows.ps1'\n",
+        cwd=root,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(path for path in sys.path if path)},
+        timeout=60,
+    )
+    assert "Python:" in result.stdout
+    assert "Compute:" in result.stdout
+    assert f"Local model: {model}" in result.stdout
+    assert "Frontend missing" in result.stdout
+    assert config.read_bytes() == expected
+    assert model.read_bytes() == b"Diagnostic must not load or replace weights"
+
+
 def test_cmd_launcher_paths_with_spaces_and_existing_install(tmp_path):
     root = tmp_path / "Reo Work & safe"
     scripts = root / "scripts"

@@ -16,7 +16,8 @@ if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
 }
 Push-Location $root
 try {
-    & $python -c @'
+    # Windows PowerShell strips embedded quotes from native -c arguments.
+    @'
 import importlib
 import sys
 from pathlib import Path
@@ -56,7 +57,7 @@ if config.is_file():
         print("trusted weights and set config.yaml model to their absolute path. No download here.")
 else:
     print("config.yaml missing: run install-windows.ps1. Existing configuration is never replaced.")
-'@
+'@ | & $python -
     if ($LASTEXITCODE -ne 0) {
         throw "Python prerequisite checks failed; apply the fix above."
     }
