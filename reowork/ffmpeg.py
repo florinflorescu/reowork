@@ -123,12 +123,14 @@ def encoding_error(diagnostics: bytes, code: int | None) -> str:
 
 
 def _test_encode(executable: str, encoder: str) -> None:
+    # NVENC has minimum frame dimensions that exceed the tiny software-encoder probe.
+    size = 256 if encoder == "h264_nvenc" else 16
     with tempfile.TemporaryDirectory(prefix="reowork-ffmpeg-") as temporary:
         destination = Path(temporary) / "encoding-test.mp4"
         try:
             result = subprocess.run(
-                encoder_command(executable, 16, 16, 1, destination, encoder=encoder),
-                input=bytes(16 * 16 * 3),
+                encoder_command(executable, size, size, 1, destination, encoder=encoder),
+                input=bytes(size * size * 3),
                 capture_output=True,
                 timeout=30,
             )

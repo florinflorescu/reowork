@@ -1,10 +1,12 @@
 import json
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
 
+from reowork import pipeline
 from reowork.config import Settings, load_settings
 from reowork.pipeline import AnalysisService
 
@@ -127,6 +129,59 @@ def test_compare_reuses_cached_snapshot_detections_and_prunes_finished_jobs(
     assert second["status"] == "completed"
     # Only the new `after` image should trigger detection; `before` came from cache.
     assert detector.calls == calls_after_before + 1
+    assert service.futures == {}
+    assert service.job_inputs == {}
+    assert service.cancel_events == {}
+
+
+@pytest.mark.parametrize(
+    ("kind", "phase"),
+    [
+        ("image", "detection"),
+        ("compare", "detection"),
+        ("compare", "reference"),
+        ("image", "report"),
+        ("compare", "report"),
+    ],
+)
+def test_running_job_cancellation_prevents_completion(
+    service, images, detector, monkeypatch, kind, phase
+):
+    started = threading.Event()
+    release = threading.Event()
+    detect = detector.detect
+    save_report = pipeline.save_report
+
+    def block():
+        started.set()
+        assert release.wait(5)
+
+    def blocking_detect(frame):
+        detections = detect(frame)
+        if phase == "detection" or (phase == "reference" and detector.calls == 2):
+            block()
+        return detections
+
+    def blocking_report(*args):
+        block()
+        return save_report(*args)
+
+    monkeypatch.setattr(detector, "detect", blocking_detect)
+    if phase == "report":
+        monkeypatch.setattr(pipeline, "save_report", blocking_report)
+    before, after = images
+    job = service.submit(kind, after, before if kind == "compare" else None)
+    try:
+        assert started.wait(5)
+        assert service.cancel(job["id"])["status"] == "running"
+    finally:
+        release.set()
+    with pytest.raises(RuntimeError, match="Cancelled by user"):
+        service.wait(job["id"])
+    cancelled = service.store.get(job["id"])
+    assert cancelled["status"] == "failed"
+    assert cancelled["result"] is None
+    assert detector.calls == (1 if phase == "detection" or kind == "image" else 2)
     assert service.futures == {}
     assert service.job_inputs == {}
     assert service.cancel_events == {}

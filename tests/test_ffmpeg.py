@@ -192,3 +192,20 @@ def test_encoder_command_supports_nvenc_and_auto_fallback(monkeypatch, tmp_path)
     assert ffmpeg.resolve_video_encoder("auto", "ffmpeg") == "libx264"
     with pytest.raises(RuntimeError, match="No NVENC device"):
         ffmpeg.resolve_video_encoder("nvenc", "ffmpeg")
+
+
+@pytest.mark.parametrize("preference", ["nvenc", "auto"])
+def test_nvenc_probe_uses_a_frame_large_enough_for_hardware(monkeypatch, preference):
+    def encode(command, **kwargs):
+        assert command[command.index("-c:v") + 1] == "h264_nvenc"
+        width, height = map(int, command[command.index("-video_size") + 1].split("x"))
+        assert len(kwargs["input"]) == width * height * 3
+        if width < 145:
+            return subprocess.CompletedProcess(
+                command, 1, stderr=b"Frame Dimension less than the minimum supported value"
+            )
+        Path(command[-1]).write_bytes(b"encoded")
+        return subprocess.CompletedProcess(command, 0, stderr=b"")
+
+    monkeypatch.setattr(ffmpeg.subprocess, "run", encode)
+    assert ffmpeg.resolve_video_encoder(preference, "ffmpeg") == "h264_nvenc"

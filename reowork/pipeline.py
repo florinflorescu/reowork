@@ -319,6 +319,8 @@ class AnalysisService:
                     masks.get(mask_camera(Path(result.source))),
                     detection_options,
                 )
+                if cancel_event is not None and cancel_event.is_set():
+                    raise JobCancelledError("Cancelled by user")
                 self.store.progress(identity, 0.6, "Analyzing objects")
                 if ref is not None:
                     before = read_image(ref)
@@ -329,6 +331,8 @@ class AnalysisService:
                         masks.get(mask_camera(Path(result.reference))),
                         detection_options,
                     )
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise JobCancelledError("Cancelled by user")
                     result.comparison = compare(
                         before,
                         frame,
@@ -341,8 +345,13 @@ class AnalysisService:
                 raise ValueError(
                     "file changed during processing; select it again after upload completes"
                 )
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError("Cancelled by user")
             save_report(directory, result, frame)
-            self.store.finish(result)
+            with self.lock:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise JobCancelledError("Cancelled by user")
+                self.store.finish(result)
         except JobCancelledError as exc:
             logger.info("Analysis %s cancelled", identity)
             self.store.fail(identity, str(exc))
@@ -384,6 +393,8 @@ class AnalysisService:
             mask = masks.get(mask_camera(Path(source)))
             frame = read_image(path)
             key, detections = self._detect_cached(path, stamp, frame, mask, detection_options)
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError("Cancelled by user")
             investigation.snapshots.append(
                 Snapshot(
                     source=source,
