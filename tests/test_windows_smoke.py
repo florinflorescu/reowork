@@ -85,14 +85,15 @@ def test_cmd_launcher_paths_with_spaces_and_existing_install(tmp_path):
         'if ($Port -ne 8123) { throw "Arguments lost" }\n'
         'Set-Content -LiteralPath (Join-Path $PSScriptRoot "started.txt") -Value "ready"\n'
     )
-    subprocess.run(
-        ["cmd.exe", "/d", "/c", str(scripts / "launch-windows.cmd"), "-Port", "8123"],
+    # /s strips the outer pair; retain quotes around the batch path itself.
+    result = subprocess.run(
+        f'cmd.exe /d /s /c ""{scripts / "launch-windows.cmd"}" -Port 8123"',
         cwd=tmp_path,
-        check=True,
         capture_output=True,
         text=True,
         timeout=30,
     )
+    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
     assert (scripts / "started.txt").read_text().strip() == "ready"
     assert (root / "config.yaml").read_text() == "preserve me"
 
@@ -117,7 +118,11 @@ def test_installer_preserves_configuration_and_does_not_enable_watching(tmp_path
     (root / "config.example.yaml").write_text(defaults)
     if existing:
         (root / "config.yaml").write_text("workspace: 'D:/Private Source'\nwatch_enabled: true\n")
-    expected = (root / "config.yaml").read_bytes() if existing else defaults.encode()
+    expected = (
+        (root / "config.yaml").read_bytes()
+        if existing
+        else (root / "config.example.yaml").read_bytes()
+    )
     powershell(
         "$ErrorActionPreference = 'Stop'\n"
         "function uv { $global:LASTEXITCODE = 0 }\n"

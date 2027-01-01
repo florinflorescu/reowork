@@ -36,9 +36,11 @@ def test_startup_selects_five_newest_pictures_per_camera_and_folder(
     watcher = DirectoryWatcher(settings, service)
     watcher.scan_recent()
     assert set(watcher.pending) == set(root[2:] + other_camera + other_folder)
-    watcher.drain()
+    watcher.drain(min(item.since for item in watcher.pending.values()))
     assert service.store.recent() == []
-    watcher.drain(time.monotonic() + 1)
+    watcher.drain(
+        max(item.since for item in watcher.pending.values()) + settings.stable_seconds + 1
+    )
     jobs = {job["source"]: job for job in service.store.recent()}
     assert len(jobs) == 9
     assert all(job["status"] == "completed" for job in jobs.values())
