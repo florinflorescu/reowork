@@ -108,6 +108,39 @@ class ObjectCount(BaseModel):
     count: int
 
 
+class ObjectOffset(BaseModel):
+    label: str
+    start_seconds: float | None
+    end_seconds: float | None
+    track_id: int | None
+
+
+class ObjectSearchItem(BaseModel):
+    job_id: str
+    source: str
+    kind: Literal["image", "video"]
+    camera_id: str | None
+    captured_at: str
+    timezone: str
+    capture_time_source: str
+    artifact: str | None
+    artifact_available: bool
+    detections: list[ObjectCount]
+    offsets: list[ObjectOffset]
+
+
+class ObjectSearchCoverage(BaseModel):
+    indexed_sources: int
+    unsearchable_sources: int
+    notes: list[str]
+
+
+class ObjectSearchPage(BaseModel):
+    items: list[ObjectSearchItem]
+    next_cursor: str | None = None
+    coverage: ObjectSearchCoverage
+
+
 class CameraDetection(BaseModel):
     job_id: str
     camera_id: str

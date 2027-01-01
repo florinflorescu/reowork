@@ -19,7 +19,14 @@ from reowork.ffmpeg import check_ffmpeg
 from reowork.files import relative_path, workspace_path
 from reowork.gmail import GmailIntake
 from reowork.masks import MAX_MASK_BYTES, validate_camera
-from reowork.models import ActivityCategory, CameraActivity, CameraAnalysisPage, CameraDetection
+from reowork.models import (
+    ActivityCategory,
+    CameraActivity,
+    CameraAnalysisPage,
+    CameraDetection,
+    ObjectSearchPage,
+)
+from reowork.object_search import artifact_path
 from reowork.pipeline import AnalysisService, QueueFullError
 from reowork.retention import DailyCleanup, clean_old_files
 from reowork.watcher import DirectoryWatcher
@@ -471,6 +478,33 @@ def create_app(
         ):
             raise HTTPException(404, "camera not found")
 
+    @app.get("/api/search/object-labels")
+    def object_labels(request: Request):
+        return request.app.state.service.store.object_labels()
+
+    @app.get("/api/search/objects", response_model=ObjectSearchPage)
+    def search_objects(
+        request: Request,
+        label: str | None = Query(default=None, min_length=1, max_length=100),
+        category: ActivityCategory = "all",
+        camera: str | None = Query(default=None, max_length=100),
+        start: str | None = None,
+        end: str | None = None,
+        limit: int = Query(default=30, ge=1, le=100),
+        cursor: str | None = Query(default=None, max_length=2048),
+    ):
+        if camera is not None:
+            validate_camera(camera)
+        return request.app.state.service.store.search_objects(
+            label=label,
+            category=category,
+            camera=camera,
+            start=start,
+            end=end,
+            limit=limit,
+            cursor=cursor,
+        )
+
     @app.get("/api/cameras/{camera}/analyses", response_model=CameraAnalysisPage)
     def camera_analyses(
         camera: str,
@@ -669,7 +703,10 @@ def create_app(
         filename = job["result"]["artifacts"].get(name)
         if filename is None:
             raise HTTPException(404, "artifact not found")
-        return FileResponse(settings.output / identity / filename)
+        path = artifact_path(settings.output, identity, filename)
+        if path is None or not path.is_file():
+            raise HTTPException(404, "artifact not found")
+        return FileResponse(path)
 
     dist = web_dist or Path(__file__).resolve().parents[2] / "web" / "dist"
     if dist.is_dir():

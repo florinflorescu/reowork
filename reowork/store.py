@@ -8,6 +8,9 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
+from pydantic import ValidationError
+
+from reowork import object_search
 from reowork.config import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS
 from reowork.files import camera_capture
 from reowork.masks import mask_camera
@@ -134,6 +137,14 @@ class Store:
             history_columns = {
                 row["name"] for row in db.execute("PRAGMA table_info(camera_analyses)")
             }
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS object_missing_metadata (job_id TEXT PRIMARY KEY)"
+            )
+            if (
+                "camera_analyses" not in existing_tables
+                or not {"timezone", "capture_time_source"} <= history_columns
+            ):
+                db.execute("INSERT OR IGNORE INTO object_missing_metadata SELECT id FROM jobs")
             for name, default in (("timezone", "UTC"), ("capture_time_source", "camera_clock")):
                 if name not in history_columns:
                     db.execute(
@@ -183,13 +194,23 @@ class Store:
                     "JOIN camera_analyses a ON a.job_id=j.id "
                     "WHERE j.status='completed' AND j.kind IN ('image','compare')"
                 ):
-                    self._index_camera_detections(
-                        db, Analysis.model_validate_json(row["result"]), row["created_at"]
-                    )
+                    try:
+                        result = Analysis.model_validate_json(row["result"])
+                        self._index_camera_detections(db, result, row["created_at"])
+                    except (ValidationError, ValueError, TypeError):
+                        logger.warning("Skipping malformed legacy camera summary")
+                        continue
                 db.execute(
                     "INSERT OR REPLACE INTO maintenance "
                     "VALUES ('camera_detection_summaries_v1','1')"
                 )
+        object_search.migrate(self)
+
+    def search_objects(self, **filters):
+        return object_search.search(self, ACTIVITY_LABELS, **filters)
+
+    def object_labels(self):
+        return object_search.labels(self, ACTIVITY_LABELS)
 
     def video_analysis_enabled(self, default: bool) -> bool:
         with self.connection() as db:
@@ -652,6 +673,9 @@ class Store:
 
     def delete_job(self, identity: str):
         with self.connection() as db:
+            object_search.remove(db, identity)
+            db.execute("DELETE FROM object_capture_metadata WHERE job_id=?", (identity,))
+            db.execute("DELETE FROM object_missing_metadata WHERE job_id=?", (identity,))
             for table in ("detections", "changes", "camera_analyses", "camera_detection_summaries"):
                 db.execute(f"DELETE FROM {table} WHERE job_id=?", (identity,))
             db.execute("DELETE FROM jobs WHERE id=?", (identity,))
@@ -767,6 +791,17 @@ class Store:
             )
             path = PurePosixPath(source)
             camera = camera or mask_camera(path)
+            db.execute(
+                "INSERT INTO object_capture_metadata VALUES (?,?,?,?,?)",
+                (
+                    job_id,
+                    camera,
+                    captured_at or camera_capture(path)[1],
+                    timezone,
+                    capture_time_source
+                    or ("camera_clock" if camera_capture(path)[0] else "file_mtime"),
+                ),
+            )
             if kind in ("image", "compare", "video") and camera is not None:
                 db.execute(
                     "INSERT INTO camera_analyses"
@@ -823,6 +858,16 @@ class Store:
                 (result.model_dump_json(), result.id),
             )
             self._index_camera_detections(db, result, row["created_at"])
+            object_search.index(
+                db,
+                {
+                    "id": result.id,
+                    "kind": result.kind,
+                    "source": result.source,
+                    "result": result.model_dump_json(),
+                    "created_at": row["created_at"],
+                },
+            )
             db.executemany(
                 "INSERT INTO detections VALUES (?,?,?,?,?)",
                 [
