@@ -176,3 +176,19 @@ def test_unrelated_detector_io_error_is_not_mislabeled_as_encoder_failure(
     monkeypatch.setattr(detector, "track", fail)
     with pytest.raises(OSError, match="detector input failed"):
         tracker.track_video(clip, tmp_path / "annotated.mp4", detector, lambda value, stage: None)
+
+
+def test_encoder_command_supports_nvenc_and_auto_fallback(monkeypatch, tmp_path):
+    cmd = ffmpeg.encoder_command("ffmpeg", 64, 64, 10, tmp_path / "out.mp4", encoder="h264_nvenc")
+    assert cmd[cmd.index("-c:v") + 1] == "h264_nvenc"
+    assert "-cq" in cmd
+
+    def fail_nvenc(executable, encoder):
+        if encoder == "h264_nvenc":
+            raise RuntimeError("No NVENC device")
+
+    monkeypatch.setattr(ffmpeg, "_test_encode", fail_nvenc)
+    assert ffmpeg.resolve_video_encoder("libx264", "ffmpeg") == "libx264"
+    assert ffmpeg.resolve_video_encoder("auto", "ffmpeg") == "libx264"
+    with pytest.raises(RuntimeError, match="No NVENC device"):
+        ffmpeg.resolve_video_encoder("nvenc", "ffmpeg")

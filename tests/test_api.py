@@ -346,3 +346,33 @@ def test_nested_output_directory_is_hidden(settings, detector):
     with TestClient(create_app(settings, nested)) as client:
         assert client.get("/api/tree").json()["entries"] == []
         assert client.get("/api/tree", params={"path": "output"}).status_code == 400
+
+
+def test_config_exposes_device_and_queue_depth(settings, service):
+    with TestClient(create_app(settings, service)) as client:
+        data = client.get("/api/config").json()
+        assert data["video_encoder"] == "libx264"
+        assert data["queue_depth"] == 0
+        assert set(data["device"]) >= {"configured", "active", "cuda_available"}
+
+
+def test_cancel_endpoint_handles_unknown_completed_and_queued_jobs(settings, service, images):
+    import threading
+
+    with TestClient(create_app(settings, service)) as client:
+        assert client.post("/api/jobs/missing/cancel").status_code == 404
+        done = client.post("/api/analyze/image", json={"path": images[0].name}).json()
+        service.wait(done["id"])
+        assert client.post(f"/api/jobs/{done['id']}/cancel").status_code == 409
+
+        gate = threading.Event()
+        blocker = service.executor.submit(gate.wait)
+        queued = client.post("/api/analyze/image", json={"path": images[1].name}).json()
+        try:
+            response = client.post(f"/api/jobs/{queued['id']}/cancel")
+            assert response.status_code == 202
+        finally:
+            gate.set()
+            blocker.result()
+        with pytest.raises(RuntimeError, match="Cancelled"):
+            service.wait(queued["id"])

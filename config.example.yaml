@@ -5,7 +5,12 @@ model: yolo26s.pt
 # Larger inputs preserve detail on distant objects; also used for video tracking.
 inference_size: 1280
 confidence: 0.35
-device: cpu
+# Use "auto" (CUDA if available, else MPS, else CPU), "0"/"cuda", "mps", or "cpu".
+device: auto
+# FP16 inference: leave omitted/null for safe default (off on CPU and pre-Turing GPUs).
+# half: false
+# Video encoder: "libx264" (CPU, default), "nvenc" (NVIDIA GPU), or "auto" (NVENC fallback to libx264).
+video_encoder: libx264
 reference_mode: previous
 # reference_image: ./workspace/reference.jpg
 stable_seconds: 3

@@ -112,6 +112,26 @@ def test_restart_marks_interrupted_jobs_failed(service):
     assert service.store.get("interrupted")["status"] == "failed"
 
 
+def test_compare_reuses_cached_snapshot_detections_and_prunes_finished_jobs(
+    service, settings, images, detector
+):
+    before, after = images
+    first = service.wait(service.submit("image", before)["id"])
+    assert first["status"] == "completed"
+    calls_after_before = detector.calls
+    assert service.futures == {}
+    assert service.job_inputs == {}
+    assert service.cancel_events == {}
+
+    second = service.wait(service.submit("compare", after, before)["id"])
+    assert second["status"] == "completed"
+    # Only the new `after` image should trigger detection; `before` came from cache.
+    assert detector.calls == calls_after_before + 1
+    assert service.futures == {}
+    assert service.job_inputs == {}
+    assert service.cancel_events == {}
+
+
 def test_source_changes_while_queued_is_not_processed(service, images, detector):
     import threading
 
