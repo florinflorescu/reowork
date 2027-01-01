@@ -31,6 +31,7 @@ function response(data: unknown, status = 200) {
 }
 
 beforeEach(() => {
+  window.history.replaceState(null, "", "/");
   vi.stubGlobal("fetch", mockFetch);
   mockFetch.mockImplementation(input => String(input).startsWith("/api/jobs/")
     ? response(job) : response({ items: [item, failed], next_cursor: null }));
@@ -56,7 +57,7 @@ describe("per-camera analysis history", () => {
     expect(screen.getByText(/All retained analyses loaded/)).toBeInTheDocument();
     expect(view.container.querySelectorAll("img, video")).toHaveLength(0);
     expect(mockFetch).toHaveBeenCalledTimes(1);
-    fireEvent.change(screen.getByRole("combobox"), { target: { value: "01" } });
+    fireEvent.change(screen.getByRole("combobox", { name: "Camera" }), { target: { value: "01" } });
     expect(changeCamera).toHaveBeenCalledWith("01");
   });
 

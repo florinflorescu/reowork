@@ -27,6 +27,7 @@ function response(data: unknown, status = 200) {
 }
 
 beforeEach(() => {
+  window.history.replaceState(null, "", "/");
   vi.stubGlobal("fetch", mockFetch);
   mockFetch.mockImplementation(input => String(input).startsWith("/api/jobs/")
     ? response(job) : response([person, animal]));
@@ -60,6 +61,7 @@ describe("FTP camera activity dashboard", () => {
     const select = vi.fn();
     const camera = { camera_id: "00", name: "Yard", source: person.source, has_mask: false };
     const view = render(<CameraDashboard onSelect={select} onToggleVideo={toggle} cameras={[camera]} />);
+    fireEvent.click(screen.getByLabelText("Actions for Yard"));
     const checkbox = screen.getByRole("checkbox", { name: "Build snapshot videos for Yard" });
     expect(checkbox).not.toBeChecked();
     fireEvent.click(checkbox);
@@ -76,6 +78,7 @@ describe("FTP camera activity dashboard", () => {
     render(<CameraDashboard onSelect={vi.fn()}
       cameras={[{ camera_id: "00", source: person.source, has_mask: false }]}
       onToggleVideo={vi.fn().mockRejectedValue(new Error("FFmpeg is unavailable"))} />);
+    fireEvent.click(screen.getByLabelText("Actions for Camera 00"));
     const checkbox = screen.getByRole("checkbox", { name: "Build snapshot videos for Camera 00" });
     fireEvent.click(checkbox);
     expect(await screen.findByRole("alert")).toHaveTextContent("FFmpeg is unavailable");
@@ -106,6 +109,7 @@ describe("FTP camera activity dashboard", () => {
     const select = vi.fn();
     const view = render(<CameraDashboard onSelect={select} onRename={rename}
       cameras={[{ camera_id: "00", source: person.source, has_mask: false }]} />);
+    fireEvent.click(screen.getByLabelText("Actions for Camera 00"));
     fireEvent.click(await screen.findByRole("button", { name: "Rename Camera 00" }));
     fireEvent.change(screen.getByLabelText("Friendly name"), { target: { value: "Front yard" } });
     fireEvent.click(screen.getByRole("button", { name: "Save name" }));
@@ -114,6 +118,7 @@ describe("FTP camera activity dashboard", () => {
     expect(select).not.toHaveBeenCalled();
     view.rerender(<CameraDashboard onSelect={select} onRename={rename}
       cameras={[{ camera_id: "00", name: "Front yard", source: person.source, has_mask: false }]} />);
+    fireEvent.click(screen.getByLabelText("Actions for Front yard"));
     fireEvent.click(screen.getByRole("button", { name: "Rename Front yard" }));
     fireEvent.change(screen.getByLabelText("Friendly name"), { target: { value: "" } });
     fireEvent.click(screen.getByRole("button", { name: "Save name" }));
@@ -124,6 +129,7 @@ describe("FTP camera activity dashboard", () => {
     render(<CameraDashboard onSelect={vi.fn()}
       cameras={[{ camera_id: "00", name: "Yard", source: person.source, has_mask: false }]}
       onRename={vi.fn().mockRejectedValue(new Error("Unable to save name"))} />);
+    fireEvent.click(screen.getByLabelText("Actions for Yard"));
     fireEvent.click(screen.getByRole("button", { name: "Rename Yard" }));
     fireEvent.change(screen.getByLabelText("Friendly name"), { target: { value: "Garage" } });
     fireEvent.click(screen.getByRole("button", { name: "Save name" }));
@@ -137,7 +143,7 @@ describe("FTP camera activity dashboard", () => {
   it("shows camera identity, camera-local time and distinct scene-change kinds", async () => {
     render(<CameraDashboard onSelect={vi.fn()} />);
     expect(await screen.findByText("Camera 00")).toBeInTheDocument();
-    expect(screen.getByText("2026-10-29 08:00:20")).toBeInTheDocument();
+    expect(screen.getAllByText("2026-10-29 08:00:20").length).toBeGreaterThan(0);
     expect(screen.getByText("2 person")).toBeInTheDocument();
     expect(screen.getByText("1 cat")).toBeInTheDocument();
     expect(screen.getAllByText("LATEST MATCH")).toHaveLength(1);
@@ -185,6 +191,7 @@ describe("FTP camera activity dashboard", () => {
     const select = vi.fn();
     render(<CameraDashboard onSelect={select} onEditMask={edit}
       cameras={[{ camera_id: "00", source: person.source, has_mask: true }]} />);
+    fireEvent.click(screen.getByLabelText("Actions for Camera 00"));
     fireEvent.click(await screen.findByRole("button", { name: "Edit mask for camera 00" }));
     expect(screen.getByText("Mask saved")).toBeInTheDocument();
     expect(edit).toHaveBeenCalledWith("00", person.source);

@@ -1,5 +1,6 @@
 param(
-    [switch]$Cuda
+    [switch]$Cuda,
+    [string]$CudaIndexUrl = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -18,46 +19,66 @@ Push-Location $root
 try {
     & uv sync --locked --no-dev --python 3.12
     if ($LASTEXITCODE -ne 0) {
-        throw "Dependency installation failed."
+        throw "Dependency installation failed. Check network access/free disk space and rerun."
     }
     $python = Join-Path $root ".venv\Scripts\python.exe"
     if ($Cuda) {
         if (-not (Get-Command nvidia-smi -ErrorAction SilentlyContinue)) {
-            throw "-Cuda was specified, but nvidia-smi was not found on PATH."
+            throw "-Cuda needs nvidia-smi. Update the NVIDIA driver, or rerun without -Cuda for CPU."
         }
-        $cap = (& nvidia-smi --query-gpu=compute_cap --format=csv,noheader | Select-Object -First 1).Trim()
-        # cu126 retains Pascal (sm_61, e.g. GTX 1060) support while also supporting newer NVIDIA GPUs.
-        $indexUrl = "https://download.pytorch.org/whl/cu126"
+        $cap = & nvidia-smi --query-gpu=compute_cap --format=csv,noheader |
+            Select-Object -First 1
+        if ($LASTEXITCODE -ne 0 -or -not $cap) {
+            throw "NVIDIA GPU query failed. Check the NVIDIA driver, or rerun without -Cuda."
+        }
+        $cap = $cap.Trim()
+        $capability = [double]::Parse($cap, [Globalization.CultureInfo]::InvariantCulture)
         $versions = & $python -c "import importlib.metadata as m; print(m.version('torch').split('+')[0], m.version('torchvision').split('+')[0])"
         if ($LASTEXITCODE -ne 0) {
             throw "Failed to read installed torch/torchvision versions."
         }
         $torchVer, $visionVer = $versions.Trim() -split "\s+"
-        Write-Host "Detected NVIDIA GPU (compute capability $cap). Installing PyTorch $torchVer / torchvision $visionVer from $indexUrl ..."
+        $indexUrl = "https://download.pytorch.org/whl/cu130"
+        if ($capability -lt 6.0) {
+            throw "This GPU is too old for the supported CUDA builds. Use CPU setup."
+        }
+        if ($capability -lt 7.5) {
+            # Current CUDA 13 builds dropped Pascal/Volta; use a matching legacy wheel pair.
+            $indexUrl = "https://download.pytorch.org/whl/cu126"
+            $torchVer = "2.7.1"
+            $visionVer = "0.22.1"
+        }
+        if ($CudaIndexUrl) {
+            $indexUrl = $CudaIndexUrl
+        }
+        Write-Host "Detected NVIDIA GPU ($cap). Installing torch $torchVer / torchvision $visionVer from $indexUrl ..."
         & uv pip install --python $python --reinstall "torch==$torchVer" "torchvision==$visionVer" --index-url $indexUrl
         if ($LASTEXITCODE -ne 0) {
-            throw "CUDA PyTorch installation failed."
+            throw "CUDA wheel installation failed. Check driver/wheel compatibility; choose -CudaIndexUrl or use CPU setup."
         }
-        & $python -c "import torch; print('PyTorch:', torch.__version__, '| CUDA available:', torch.cuda.is_available(), '| Device:', torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'none')"
+        & $python -c "import torch; print('PyTorch:', torch.__version__, '| CUDA available:', torch.cuda.is_available()); assert torch.cuda.is_available(), 'CUDA unavailable: update the NVIDIA driver or use CPU setup'"
+        if ($LASTEXITCODE -ne 0) {
+            throw "CUDA validation failed. Check the NVIDIA driver; CPU remains supported."
+        }
     }
     & $python -m reowork.ffmpeg
     if ($LASTEXITCODE -ne 0) {
-        throw "Video encoding check failed. Fix the FFmpeg error above and rerun this installer."
+        Write-Warning "Video encoding unavailable. Install FFmpeg: winget install --id Gyan.FFmpeg --exact . Images still work; restart after fixing FFmpeg."
     }
     if (-not (Test-Path -LiteralPath "config.yaml")) {
-        $config = Get-Content -LiteralPath "config.example.yaml" -Raw -Encoding UTF8
-        $config.Replace("watch_enabled: false", "watch_enabled: true") |
-            Set-Content -LiteralPath "config.yaml" -Encoding UTF8
-        Write-Host "Created config.yaml: FTP-folder watching enabled, device auto, Gmail disabled."
+        [IO.File]::Copy(
+            (Join-Path $root "config.example.yaml"), (Join-Path $root "config.yaml"), $false
+        )
+        Write-Host "Created config.yaml from safe defaults. Select your source folder in Settings; watching and original deletion are not automatically enabled."
     } else {
         Write-Host "Preserving existing config.yaml and its Gmail/FTP settings."
     }
     New-Item -ItemType Directory -Path "ftp_folder" -Force | Out-Null
-    if (-not (Test-Path -LiteralPath (Join-Path $root "web\dist"))) {
-        Write-Warning "web\dist is missing. Install Node.js (20.19+ or 22.12+) and run 'cd web; npm ci; npm run build' to serve the web UI."
+    if (-not (Test-Path -LiteralPath (Join-Path $root "web\dist\index.html"))) {
+        Write-Warning "web\dist is missing. Prefer the prebuilt Windows artifact (no Node needed). Source setup: install Node.js 22.12+ and run 'cd web; npm.cmd ci; npm.cmd run build'."
     }
     Write-Host "Setup complete."
-    Write-Host "Run scripts/start-windows.ps1 to start ReoWork."
+    Write-Host "Double-click scripts\launch-windows.cmd to start ReoWork."
 } finally {
     Pop-Location
 }

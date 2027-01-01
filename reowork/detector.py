@@ -100,6 +100,7 @@ class YoloDetector:
         self._model = None
         self._tracking_model = None
         self._active_device: str | None = None
+        self.inference_options: dict = {}
 
     @property
     def active_device(self) -> str:
@@ -128,6 +129,7 @@ class YoloDetector:
         }
         if _resolve_half(self.settings, device):
             options["half"] = True
+        options.update(self.inference_options)
         return options
 
     @staticmethod

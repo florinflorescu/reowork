@@ -1,3 +1,4 @@
+import os
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -53,7 +54,9 @@ def test_browser_authorization_requests_only_explicitly_approved_scope(
     monkeypatch.setattr("reowork.gmail_auth.InstalledAppFlow.from_client_secrets_file", factory)
     authorize(settings, allow_delete)
     factory.assert_called_once_with(str(secret), scopes=[scope])
-    assert settings.gmail_token.stat().st_mode & 0o777 == 0o600
+    # Windows file access is governed by ACLs, not POSIX mode bits.
+    if os.name != "nt":
+        assert settings.gmail_token.stat().st_mode & 0o777 == 0o600
     assert load_credentials(settings).has_scopes([scope])
 
 

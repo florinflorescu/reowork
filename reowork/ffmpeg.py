@@ -168,6 +168,45 @@ def check_ffmpeg() -> str:
     return executable
 
 
+def probe_encoder(executable: str, encoder: str) -> None:
+    """Probe one frame without writing a video or loading the detection model."""
+    size = 256
+    command = [
+        executable,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pixel_format",
+        "bgr24",
+        "-video_size",
+        f"{size}x{size}",
+        "-framerate",
+        "1",
+        "-i",
+        "-",
+        "-frames:v",
+        "1",
+        "-an",
+        "-c:v",
+        encoder,
+        "-pix_fmt",
+        "yuv420p",
+        "-f",
+        "null",
+        "-",
+    ]
+    try:
+        result = subprocess.run(
+            command, input=bytes(size * size * 3), capture_output=True, timeout=5
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f"FFmpeg {encoder} check failed: {exc}") from exc
+    if result.returncode:
+        raise RuntimeError(encoding_error(result.stderr, result.returncode))
+
+
 def main() -> int:
     try:
         executable = check_ffmpeg()

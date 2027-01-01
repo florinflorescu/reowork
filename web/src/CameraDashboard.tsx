@@ -1,6 +1,9 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { api, artifactUrl, formatCaptureTime as captureTime } from "./api";
 import type { ActivityCategory, Camera, CameraDetection, Job } from "./types";
+import { Freshness } from "./HealthStatus";
+import { useUrlState } from "./useUrlState";
+import { usePolling } from "./usePolling";
 
 const categories: { value: ActivityCategory; label: string }[] = [
   { value: "all", label: "All detections" },
@@ -18,9 +21,11 @@ function Thumbnail({ event }: { event: CameraDetection }) {
         onError={() => setFailed(true)} />;
 }
 
-function CameraHeading({ camera, onRename, onToggleVideo }: {
+function CameraHeading({ camera, onRename, onToggleVideo, onEditMask, onProfile, source }: {
   camera: Camera; onRename?: (camera: string, name: string) => Promise<void>;
   onToggleVideo?: (camera: string, enabled: boolean) => Promise<void>;
+  onEditMask?: (camera: string, source: string) => void;
+  onProfile?: (camera: string) => void; source?: string | null;
 }) {
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState("");
@@ -60,9 +65,23 @@ function CameraHeading({ camera, onRename, onToggleVideo }: {
   return <div className="camera-card-heading">
     <div className="camera-card-title">
       <h3>{label}</h3>
-      {onRename && !editing && <button aria-label={`Rename ${label}`} onClick={() => {
+      {(onRename || onToggleVideo || onEditMask || onProfile) && !editing && <details className="camera-actions"><summary aria-label={`Actions for ${label}`}>Actions</summary>{onRename && <button aria-label={`Rename ${label}`} onClick={() => {
         setName(camera.name || ""); setError(""); setEditing(true);
       }}>Rename</button>}
+      {onToggleVideo && <label className="camera-video-toggle">
+        <input type="checkbox" checked={camera.build_video ?? false} disabled={savingVideo}
+          aria-label={`Build snapshot videos for ${label}`}
+          onChange={event => void toggleVideo(event.target.checked)} />
+        {savingVideo ? "Saving…" : "Build snapshot videos"}
+      </label>}
+      {onEditMask && source && <div className="activity-mask">
+        <span>{camera.has_mask ? "Mask saved" : "No mask"}</span>
+        <button onClick={() => onEditMask(camera.camera_id, source)}>
+          Edit mask<span className="sr-only"> for camera {camera.camera_id}</span>
+        </button>
+      </div>}
+      {onProfile && <button onClick={() => onProfile(camera.camera_id)}>Edit camera profile</button>}
+      </details>}
     </div>
     {camera.name && <small>Camera {camera.camera_id}</small>}
     {editing && <form className="camera-rename" onSubmit={event => void save(event)}>
@@ -76,26 +95,23 @@ function CameraHeading({ camera, onRename, onToggleVideo }: {
         <button type="button" disabled={saving} onClick={() => setEditing(false)}>Cancel</button>
       </div>
     </form>}
-    {onToggleVideo && <label className="camera-video-toggle">
-      <input type="checkbox" checked={camera.build_video ?? false} disabled={savingVideo}
-        aria-label={`Build snapshot videos for ${label}`}
-        onChange={event => void toggleVideo(event.target.checked)} />
-      <span>{savingVideo ? "Saving video setting..." : "Build snapshot videos"}</span>
-    </label>}
     {error && <p role="alert" className="error">{error}</p>}
   </div>;
 }
 
 export function CameraDashboard({
-  onSelect, cameras = [], onEditMask, onRename, onToggleVideo, onHistory, cameraError,
+  onSelect, cameras = [], onEditMask, onRename, onToggleVideo, onHistory, cameraError, onProfile, onSetup,
 }: {
   onSelect: (job: Job, source?: string) => void; cameras?: Camera[];
   onEditMask?: (camera: string, source: string) => void;
   onRename?: (camera: string, name: string) => Promise<void>; cameraError?: string;
   onToggleVideo?: (camera: string, enabled: boolean) => Promise<void>;
   onHistory?: (camera: string) => void;
+  onProfile?: (camera: string) => void; onSetup?: () => void;
 }) {
-  const [category, setCategory] = useState<ActivityCategory>("all");
+  const { query, update } = useUrlState();
+  const category = (categories.find(item => item.value === query.get("category"))?.value ?? "all");
+  const setCategory = (value: ActivityCategory) => update({ category: value });
   const [events, setEvents] = useState<CameraDetection[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -103,32 +119,26 @@ export function CameraDashboard({
   const [openError, setOpenError] = useState("");
 
   useEffect(() => {
-    const controller = new AbortController();
-    let timer: number | undefined;
     setLoading(true);
     setEvents([]);
     setError("");
-    const load = async () => {
+  }, [category]);
+  const load = useCallback(async (signal: AbortSignal) => {
       try {
         const data = await api<CameraDetection[]>(
           `/api/detections?${new URLSearchParams({ category })}`,
-          { signal: controller.signal },
+          { signal },
         );
-        if (!controller.signal.aborted) { setEvents(data); setError(""); }
+        if (!signal.aborted) { setEvents(data); setError(""); }
       } catch (cause) {
-        if (!controller.signal.aborted) {
+        if (!signal.aborted) {
           setError(cause instanceof Error ? cause.message : "Camera detections unavailable");
         }
       } finally {
-        if (!controller.signal.aborted) {
-          setLoading(false);
-          timer = window.setTimeout(() => void load(), 5000);
-        }
+        if (!signal.aborted) setLoading(false);
       }
-    };
-    void load();
-    return () => { controller.abort(); window.clearTimeout(timer); };
   }, [category]);
+  usePolling(load, 5000);
 
   useEffect(() => {
     if (!selected) return;
@@ -184,6 +194,7 @@ export function CameraDashboard({
       <strong>No matching detections yet.</strong>
       <p>Completed NVR picture analyses with detected objects appear here. A comparison is
         not required. Gmail attachments and uploaded videos are excluded.</p>
+      {onSetup && <button onClick={onSetup}>Set up source folder</button>}
     </div>}
     <div className="activity-grid">
       {sections.map(camera => {
@@ -191,13 +202,22 @@ export function CameraDashboard({
         const latest = event !== undefined && event === latestEvent;
         const source = event?.source || camera.source;
         return <article key={camera.camera_id} aria-label={camera.name || `Camera ${camera.camera_id}`}
-          className={`activity-card${latest ? " latest" : ""}`}>
-        <CameraHeading camera={camera} onRename={onRename} onToggleVideo={onToggleVideo} />
+          className={`activity-card${latest ? " latest" : ""}${query.get("camera") === camera.camera_id ? " selected-camera" : ""}`}>
+        <CameraHeading camera={camera} onRename={onRename} onToggleVideo={onToggleVideo}
+          source={source} onEditMask={onEditMask} onProfile={onProfile} />
+        <div className="camera-freshness">
+          <span>Camera status: {camera.status ?? "unknown"}</span>
+          <Freshness label="Last received" value={camera.last_received_at} stale={camera.status === "stale" || camera.status === "offline"} />
+          <Freshness label="Last analyzed" value={camera.last_analyzed_at} />
+          <Freshness label="Last matching" value={camera.last_matching_at || event?.captured_at}
+            timezone={camera.timezone || event?.timezone} />
+          {camera.error && <p role="alert" className="error">{camera.error}</p>}
+        </div>
         {event ? <button className="activity-event"
         disabled={selected?.job_id === event.job_id}
         aria-label={`Open ${camera.name || `camera ${event.camera_id}`} detection in ${
           event.folder === "." ? "FTP root" : event.folder} at ${captureTime(event.captured_at)}`}
-        onClick={() => setSelected(event)}>
+        onClick={() => { update({ camera: camera.camera_id }); setSelected(event); }}>
         <div className="activity-preview"><Thumbnail key={event.job_id} event={event} />
           {latest && <span className="activity-latest">LATEST MATCH</span>}
         </div>
@@ -206,6 +226,8 @@ export function CameraDashboard({
           <time dateTime={captureTime(event.captured_at).replace(" ", "T")}>
             {captureTime(event.captured_at)}
           </time>
+          <small>{event.capture_time_source === "file_mtime" ? "File modification time" : "Camera clock"} · {
+            event.timezone || camera.timezone || "camera-local timezone"}</small>
           <div className="activity-changes">{event.detections.map(detection =>
             <span key={detection.label} className="badge">
               {detection.count} {detection.label}
@@ -216,12 +238,6 @@ export function CameraDashboard({
           <p className="hint">{loading ? "Loading camera detections..."
             : error ? "Camera activity unavailable."
             : "No matching detections yet."}</p>
-        </div>}
-        {onEditMask && source && <div className="activity-mask">
-          <span>{camera.has_mask ? "Mask saved" : "No mask"}</span>
-          <button onClick={() => onEditMask(camera.camera_id, source)}>
-            Edit mask<span className="sr-only"> for camera {camera.camera_id}</span>
-          </button>
         </div>}
         {onHistory && <button className="activity-history"
           aria-label={`All analyses for ${camera.name || `Camera ${camera.camera_id}`}`}

@@ -1,3 +1,7 @@
+import os
+import subprocess
+from pathlib import Path
+
 import cv2
 import numpy as np
 import pytest
@@ -5,6 +9,30 @@ import pytest
 from reowork.config import Settings
 from reowork.models import Detection
 from reowork.pipeline import AnalysisService
+
+
+@pytest.fixture(autouse=True)
+def windows_symlink_support(monkeypatch):
+    if os.name != "nt":
+        return
+    original = Path.symlink_to
+
+    def symlink(path, target, target_is_directory=False):
+        try:
+            return original(path, target, target_is_directory=target_is_directory)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                if target_is_directory:
+                    subprocess.run(
+                        ["cmd", "/c", "mklink", "/J", str(path), str(target)],
+                        check=True,
+                        capture_output=True,
+                    )
+                    return
+                pytest.skip("Windows file symlinks require Developer Mode or elevated privileges")
+            raise
+
+    monkeypatch.setattr(Path, "symlink_to", symlink)
 
 
 class ShapeDetector:

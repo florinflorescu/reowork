@@ -36,9 +36,11 @@ def test_startup_selects_five_newest_pictures_per_camera_and_folder(
     watcher = DirectoryWatcher(settings, service)
     watcher.scan_recent()
     assert set(watcher.pending) == set(root[2:] + other_camera + other_folder)
-    watcher.drain()
+    watcher.drain(min(item.since for item in watcher.pending.values()))
     assert service.store.recent() == []
-    watcher.drain(time.monotonic() + 1)
+    watcher.drain(
+        max(item.since for item in watcher.pending.values()) + settings.stable_seconds + 1
+    )
     jobs = {job["source"]: job for job in service.store.recent()}
     assert len(jobs) == 9
     assert all(job["status"] == "completed" for job in jobs.values())
@@ -108,6 +110,7 @@ def test_startup_skips_expired_pictures_reference_invalid_captures_and_aliases(
     settings, service, images, caplog
 ):
     settings.retention_enabled = True
+    settings.source_retention_enabled = True
     expired = snapshot(settings, images[0], 9)
     modified = time.time() - 49 * 3600
     os.utime(expired, (modified, modified))

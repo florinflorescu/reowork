@@ -393,7 +393,7 @@ class GmailIntake:
                 return False
             if durable:
                 for item in [path, *artifacts]:
-                    with item.open("rb") as handle:
+                    with item.open("r+b") as handle:
                         os.fsync(handle.fileno())
                 sync_directory(directory)
             return True

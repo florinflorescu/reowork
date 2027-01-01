@@ -1,0 +1,70 @@
+name: Tests and Windows package
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      YOLO_AUTOINSTALL: "false"
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install FFmpeg (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - name: Install FFmpeg (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+      - name: Install FFmpeg (Windows)
+        if: runner.os == 'Windows'
+        run: choco install ffmpeg --no-progress -y
+      - name: Install Python test environment (CPU only)
+        run: python .github/setup_python_ci.py
+      - name: Python lint
+        run: uv run --no-sync ruff check reowork tests scripts .github/setup_python_ci.py
+      - name: Python formatting
+        run: uv run --no-sync ruff format --check reowork tests scripts .github/setup_python_ci.py
+      - name: Python tests (dummy detectors; no real-model downloads)
+        run: uv run --no-sync pytest -m "not model"
+      - name: Install frontend dependencies
+        working-directory: web
+        run: npm ci
+        shell: bash
+      - name: Frontend lint, tests and production build
+        working-directory: web
+        shell: bash
+        run: npm run lint && npm test && npm run build
+      - name: Build allowlisted Windows app
+        if: runner.os == 'Windows'
+        run: python scripts/deploy_windows.py --skip-build --package reowork-windows.zip
+      - name: Upload Windows app (prebuilt frontend, no target Node.js)
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: reowork-windows
+          path: reowork-windows.zip
+          if-no-files-found: error
+          retention-days: 14

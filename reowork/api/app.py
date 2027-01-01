@@ -1,7 +1,12 @@
 import logging
+import os
+import threading
 from contextlib import ExitStack, asynccontextmanager
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -9,14 +14,14 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from reowork.config import IMAGE_EXTENSIONS, Settings
+from reowork.config import IMAGE_EXTENSIONS, Settings, validate_source
 from reowork.ffmpeg import check_ffmpeg
 from reowork.files import relative_path, workspace_path
 from reowork.gmail import GmailIntake
 from reowork.masks import MAX_MASK_BYTES, validate_camera
 from reowork.models import ActivityCategory, CameraActivity, CameraAnalysisPage, CameraDetection
-from reowork.pipeline import AnalysisService
-from reowork.retention import RETENTION_DAYS, DailyCleanup
+from reowork.pipeline import AnalysisService, QueueFullError
+from reowork.retention import DailyCleanup, clean_old_files
 from reowork.watcher import DirectoryWatcher
 
 logger = logging.getLogger(__name__)
@@ -35,13 +40,53 @@ class CompareRequest(BaseModel):
 
 class AnalysisSettingsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    analyze_videos: StrictBool
+    analyze_videos: StrictBool | None = None
+    workspace: str | None = None
+    watch_enabled: StrictBool | None = None
+    retention_enabled: StrictBool | None = None
+    source_retention_enabled: StrictBool | None = None
+    retention_days: int | None = Field(default=None, ge=1, le=3650)
+    source_retention_days: int | None = Field(default=None, ge=1, le=3650)
+    setup_complete: StrictBool | None = None
+    confirm_source_deletion: StrictBool = False
+
+    @model_validator(mode="after")
+    def valid_patch(self):
+        if not self.model_fields_set:
+            raise ValueError("provide at least one setting")
+        if any(getattr(self, key) is None for key in self.model_fields_set):
+            raise ValueError("settings must not be null")
+        return self
 
 
 class CameraSettingsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str | None = Field(default=None, max_length=80)
     build_video: StrictBool | None = None
+    source_folder: str | None = None
+    timezone: str | None = None
+    profile: Literal["fast", "balanced", "quality"] | None = None
+    confidence: float | None = Field(default=None, gt=0, le=1)
+    inference_size: int | None = Field(default=None, ge=320, le=4096)
+    categories: list[ActivityCategory] | None = Field(default=None, min_length=1, max_length=4)
+    tile_size: int | None = Field(default=None, ge=0, le=4096)
+
+    @field_validator("timezone")
+    @classmethod
+    def valid_timezone(cls, value):
+        if value is not None:
+            try:
+                ZoneInfo(value)
+            except (ZoneInfoNotFoundError, ValueError) as exc:
+                raise ValueError("timezone must be an IANA timezone") from exc
+        return value
+
+    @field_validator("tile_size")
+    @classmethod
+    def valid_tile(cls, value):
+        if value is not None and 0 < value < 320:
+            raise ValueError("tile_size must be 0 or at least 320")
+        return value
 
     @model_validator(mode="after")
     def require_setting(self):
@@ -49,6 +94,10 @@ class CameraSettingsRequest(BaseModel):
             raise ValueError("provide a camera name or build_video setting")
         if "build_video" in self.model_fields_set and self.build_video is None:
             raise ValueError("build_video must be a boolean")
+        if any(
+            getattr(self, key) is None for key in self.model_fields_set - {"name", "source_folder"}
+        ):
+            raise ValueError("camera settings must not be null")
         return self
 
     @field_validator("name")
@@ -66,21 +115,58 @@ def create_app(
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        settings.workspace.mkdir(parents=True, exist_ok=True)
         app.state.service = service if service is not None else AnalysisService(settings)
+        if not settings.setup_complete:
+            settings.workspace.mkdir(parents=True, exist_ok=True)
+        app.state.lifecycle_lock = threading.RLock()
         with ExitStack() as resources:
             resources.callback(app.state.service.close)
-            watcher = (
-                DirectoryWatcher(settings, app.state.service) if settings.watch_enabled else None
-            )
-            gmail = GmailIntake(settings, app.state.service) if settings.gmail.enabled else None
-            cleanup = DailyCleanup(app.state.service) if settings.retention_enabled else None
-            app.state.gmail = gmail
-            for component in (watcher, gmail, cleanup):
-                if component is not None:
-                    component.start()
-                    resources.callback(component.stop)
+            app.state.watcher = None
+            app.state.gmail = None
+            app.state.cleanup = None
+            resources.callback(stop_components, app)
+            start_components(app)
             yield
+
+    def stop_components(app):
+        # Cancel the worker before joining watcher/Gmail threads waiting for it.
+        app.state.service.quiesce()
+        app.state.service.watcher = None
+        with ExitStack() as stopping:
+            for name in ("cleanup", "gmail", "watcher"):
+                component = getattr(app.state, name, None)
+                if component is not None:
+                    setattr(app.state, name, None)
+                    stopping.callback(component.stop)
+
+    def start_components(app):
+        app.state.service.accepting = True
+        for name, enabled, factory in (
+            (
+                "watcher",
+                settings.watch_enabled,
+                lambda: DirectoryWatcher(settings, app.state.service),
+            ),
+            ("gmail", settings.gmail.enabled, lambda: GmailIntake(settings, app.state.service)),
+            (
+                "cleanup",
+                settings.retention_enabled or settings.source_retention_enabled,
+                lambda: DailyCleanup(app.state.service),
+            ),
+        ):
+            if enabled:
+                if name == "watcher" and settings.setup_complete:
+                    try:
+                        validate_source(settings, settings.workspace)
+                    except (ValueError, OSError) as exc:
+                        app.state.service.last_error = str(exc)
+                        logger.warning("Source watcher unavailable: %s", exc)
+                        continue
+                component = factory()
+                component.start()
+                setattr(app.state, name, component)
+                if name == "watcher":
+                    app.state.service.watcher = component
 
     app = FastAPI(title="ReoWork", lifespan=lifespan)
     app.add_middleware(
@@ -122,11 +208,22 @@ def create_app(
     async def bad_input(request, exc):
         return JSONResponse({"detail": str(exc)}, status_code=400)
 
+    @app.exception_handler(QueueFullError)
+    async def queue_full(request, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=429, headers={"Retry-After": "2"})
+
     @app.get("/api/config")
     def config(request: Request):
         service = request.app.state.service
         return {
             "workspace": settings.workspace.name,
+            "workspace_path": str(settings.workspace),
+            "output_path": str(settings.output),
+            "setup_complete": settings.setup_complete,
+            "retention_enabled": settings.retention_enabled,
+            "source_retention_enabled": settings.source_retention_enabled,
+            "retention_days": settings.retention_days,
+            "source_retention_days": settings.source_retention_days,
             "watch_enabled": settings.watch_enabled,
             "reference_mode": settings.reference_mode,
             "model": settings.model,
@@ -136,15 +233,155 @@ def create_app(
             "analyze_videos": settings.analyze_videos,
             "retention": {
                 "enabled": settings.retention_enabled,
-                "days": RETENTION_DAYS,
+                "days": settings.retention_days,
                 **service.store.retention_status(),
             },
         }
 
     @app.patch("/api/config")
     def update_config(body: AnalysisSettingsRequest, request: Request):
-        request.app.state.service.set_video_analysis_enabled(body.analyze_videos)
-        return config(request)
+        app = request.app
+        service = app.state.service
+        values = body.model_dump(exclude_unset=True, exclude={"confirm_source_deletion"})
+        if body.source_retention_enabled and not body.confirm_source_deletion:
+            raise HTTPException(
+                400, "Enabling source deletion requires confirm_source_deletion:true"
+            )
+        if "workspace" in values:
+            values["workspace"] = validate_source(settings, values["workspace"])
+            if (
+                values["workspace"] != settings.workspace
+                and body.source_retention_enabled is not True
+            ):
+                values["source_retention_enabled"] = False
+        if body.setup_complete:
+            validate_source(settings, values.get("workspace", settings.workspace))
+        candidate = Settings.model_validate({**settings.model_dump(), **values})
+        if candidate.watch_enabled:
+            validate_source(candidate, candidate.workspace)
+        with app.state.lifecycle_lock:
+            restart = any(
+                getattr(settings, key) != getattr(candidate, key)
+                for key in (
+                    "workspace",
+                    "watch_enabled",
+                    "retention_enabled",
+                    "source_retention_enabled",
+                )
+            )
+            restart = restart or (body.watch_enabled is True and app.state.watcher is None)
+            if restart:
+                stop_components(app)
+            old = settings.model_dump()
+            try:
+                for key in values:
+                    setattr(settings, key, getattr(candidate, key))
+                if restart:
+                    start_components(app)
+                persisted = {
+                    key: str(value) if isinstance(value, Path) else value
+                    for key, value in values.items()
+                }
+                service.store.save_runtime_settings(persisted)
+            except Exception:
+                if restart:
+                    stop_components(app)
+                for key, value in old.items():
+                    setattr(settings, key, value)
+                if restart:
+                    start_components(app)
+                raise
+            return config(request)
+
+    @app.get("/api/source-folders")
+    def source_folders(path: str | None = None):
+        selected = Path(path).expanduser().resolve() if path else settings.workspace
+        if not selected.is_dir() or not os.access(selected, os.R_OK | os.X_OK):
+            raise HTTPException(400, "server folder must exist and be readable")
+        folders = []
+        for child in selected.iterdir():
+            if child.name.startswith("."):
+                continue
+            try:
+                candidate = validate_source(settings, child)
+            except (OSError, ValueError):
+                continue
+            folders.append({"name": child.name, "path": str(candidate)})
+        roots = [Path.home(), Path(settings.workspace.anchor)]
+        if os.name == "nt":
+            roots.extend(
+                Path(f"{letter}:/")
+                for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                if Path(f"{letter}:/").is_dir()
+            )
+        roots = list(dict.fromkeys(roots))
+        return {
+            "path": str(selected),
+            "parent": str(selected.parent) if selected != selected.parent else None,
+            "folders": sorted(folders, key=lambda row: row["name"].casefold()),
+            "roots": [{"name": str(root), "path": str(root)} for root in roots],
+        }
+
+    @app.get("/api/retention/preview")
+    def retention_preview(
+        request: Request,
+        source_enabled: bool | None = None,
+        source_days: int | None = Query(default=None, ge=1, le=3650),
+        artifact_days: int | None = Query(default=None, ge=1, le=3650),
+    ):
+        service = request.app.state.service
+        overrides = {
+            "source_retention_enabled": source_enabled,
+            "source_retention_days": source_days,
+            "retention_days": artifact_days,
+        }
+        preview_settings = Settings.model_validate(
+            {
+                **settings.model_dump(),
+                **{key: value for key, value in overrides.items() if value is not None},
+            }
+        )
+        with service.lock:
+            active = {key for key, future in service.futures.items() if not future.done()}
+            protected = {path for key in active for path in service.job_inputs[key]}
+            watcher = request.app.state.watcher
+            if watcher:
+                with watcher.lock:
+                    protected.update(watcher.pending)
+            return clean_old_files(preview_settings, service.store, protected, active, dry_run=True)
+
+    @app.get("/api/health")
+    def health(request: Request):
+        service = request.app.state.service
+        watcher = request.app.state.watcher
+        error = None
+        try:
+            validate_source(settings, settings.workspace)
+            accessible = True
+        except (OSError, ValueError) as exc:
+            accessible, error = False, str(exc)
+        encoder = service.encoder_health()
+        pending = 0
+        if watcher:
+            with watcher.lock:
+                pending = len(watcher.pending)
+            pending += service.store.deferred_count(settings.workspace)
+        return {
+            "checked_at": datetime.now(UTC).isoformat(),
+            "source": {
+                "path": str(settings.workspace),
+                "accessible": accessible,
+                "watch_enabled": settings.watch_enabled,
+                "pending": pending,
+                "last_received_at": service.last_received_at,
+                "last_received_at_source": "file_mtime",
+                "last_analyzed_at": service.last_analyzed_at,
+                "error": error or (watcher.error if watcher else None) or service.last_error,
+            },
+            "device": service.device_info(),
+            "queue": service.queue_info(),
+            "encoder": encoder,
+        }
 
     @app.get("/api/gmail")
     def gmail_status(request: Request):
@@ -169,6 +406,43 @@ def create_app(
         masked = set(service.masks.list())
         names = service.store.camera_names()
         videos = service.store.video_cameras()
+        profiles = service.store.camera_profiles()
+        freshness = service.store.camera_health()
+        matching = {row.camera_id: row.captured_at for row in service.store.camera_detections()}
+
+        def camera_health(camera):
+            info = freshness.get(camera, {})
+            received = info.get("received_at")
+            status = "unknown"
+            if received:
+                age = datetime.now(UTC) - datetime.fromisoformat(received.replace("Z", "+00:00"))
+                status = "healthy" if age < timedelta(minutes=10) else "stale"
+            source_folder = profiles.get(camera, {}).get("source_folder")
+            if source_folder is not None:
+                try:
+                    workspace_path(settings, source_folder, directory=True)
+                except (ValueError, OSError):
+                    status = "offline"
+            elif camera in known and sources.get(camera) is None:
+                status = "offline"
+            return {
+                "last_received_at": received,
+                "last_analyzed_at": info.get("analyzed_at"),
+                "last_received_at_source": "file_mtime",
+                "last_matching_at": matching.get(camera),
+                "error": info.get("error"),
+                "status": status,
+                "timezone": "UTC",
+                "source_folder": None,
+                "profile": "balanced",
+                "confidence": settings.confidence,
+                "inference_size": settings.inference_size,
+                "categories": ["all"],
+                "tile_size": 0,
+                **service.effective_profile(camera),
+                **profiles.get(camera, {}),
+            }
+
         return [
             {
                 "camera_id": camera,
@@ -176,15 +450,25 @@ def create_app(
                 "source": sources.get(camera),
                 "has_mask": camera in masked,
                 "build_video": camera in videos,
+                **camera_health(camera),
             }
             for camera in sorted(
-                set(known) | masked | set(names) | videos | service.store.analysed_cameras()
+                set(known)
+                | masked
+                | set(names)
+                | videos
+                | service.store.analysed_cameras()
+                | set(profiles)
             )
         ]
 
     def require_camera(camera: str, service: AnalysisService):
         validate_camera(camera)
-        if not service.store.has_camera(camera) and camera not in service.masks.list():
+        if (
+            not service.store.has_camera(camera)
+            and camera not in service.masks.list()
+            and camera not in service.store.camera_profiles()
+        ):
             raise HTTPException(404, "camera not found")
 
     @app.get("/api/cameras/{camera}/analyses", response_model=CameraAnalysisPage)
@@ -193,15 +477,49 @@ def create_app(
         request: Request,
         limit: int = Query(default=20, ge=1, le=100),
         cursor: str | None = Query(default=None, max_length=512),
+        start: date | None = None,
+        end: date | None = None,
+        category: ActivityCategory = "all",
+        status: Literal["queued", "running", "cancelling", "cancelled", "completed", "failed"]
+        | None = None,
+        changes_only: bool = False,
     ):
         service = request.app.state.service
         require_camera(camera, service)
-        return service.store.camera_history(camera, limit, cursor)
+        if start and end and start > end:
+            raise HTTPException(400, "start must be on or before end")
+        return service.store.camera_history(
+            camera,
+            limit,
+            cursor,
+            start.isoformat() if start else None,
+            end.isoformat() if end else None,
+            category,
+            status,
+            changes_only,
+        )
 
     @app.patch("/api/cameras/{camera}")
     def update_camera(camera: str, body: CameraSettingsRequest, request: Request):
         service = request.app.state.service
-        require_camera(camera, service)
+        validate_camera(camera)
+        if body.source_folder is None:
+            require_camera(camera, service)
+        else:
+            if Path(body.source_folder).is_absolute() or ".." in Path(body.source_folder).parts:
+                raise HTTPException(400, "camera source folder must be workspace-relative")
+            folder = workspace_path(settings, body.source_folder, directory=True)
+            body.source_folder = relative_path(settings, folder)
+            if body.source_folder == ".":
+                body.source_folder = ""
+            for other, profile in service.store.camera_profiles().items():
+                if other == camera or profile.get("source_folder") is None:
+                    continue
+                existing = settings.workspace / profile["source_folder"]
+                if folder.is_relative_to(existing) or existing.is_relative_to(folder):
+                    raise HTTPException(400, "camera source folders must not overlap")
+            if not os.access(folder, os.R_OK | os.X_OK):
+                raise HTTPException(400, "camera source folder must be readable")
         if body.build_video:
             try:
                 check_ffmpeg()
@@ -211,11 +529,10 @@ def create_app(
             service.store.set_camera_name(camera, body.name)
         if body.build_video is not None:
             service.set_camera_video_enabled(camera, body.build_video)
-        return {
-            "camera_id": camera,
-            "name": service.store.camera_names().get(camera),
-            "build_video": camera in service.store.video_cameras(),
-        }
+        profile = body.model_dump(exclude_unset=True, exclude={"name", "build_video"})
+        if profile:
+            service.store.set_camera_profile(camera, profile)
+        return next(row for row in cameras(request) if row["camera_id"] == camera)
 
     @app.get("/api/masks")
     def masks(request: Request):
@@ -247,11 +564,19 @@ def create_app(
         return Response(status_code=204)
 
     @app.get("/api/tree")
-    def tree(path: str = ""):
+    def tree(
+        path: str = "",
+        search: str = Query(default="", max_length=200),
+        sort: Literal["name", "newest", "oldest"] = "name",
+        limit: int = Query(default=100, ge=1, le=500),
+        cursor: str | None = Query(default=None, max_length=64),
+    ):
         directory = workspace_path(settings, path, directory=True)
         entries = []
         for child in directory.iterdir():
             if child.name.startswith("."):
+                continue
+            if search.casefold() not in child.name.casefold():
                 continue
             try:
                 resolved = workspace_path(settings, child, directory=child.is_dir())
@@ -269,10 +594,29 @@ def create_app(
                     "path": relative_path(settings, child),
                     "kind": kind,
                     "size": 0 if kind == "directory" else resolved.stat().st_size,
+                    "modified_at": resolved.stat().st_mtime,
                 }
             )
-        entries.sort(key=lambda item: (item["kind"] != "directory", item["name"].lower()))
-        return {"path": relative_path(settings, directory), "entries": entries}
+        if sort == "name":
+            entries.sort(key=lambda item: (item["kind"] != "directory", item["name"].casefold()))
+        else:
+            entries.sort(
+                key=lambda item: (item["modified_at"], item["name"].casefold()),
+                reverse=sort == "newest",
+            )
+        try:
+            offset = int(cursor or "0")
+            if offset < 0:
+                raise ValueError()
+        except ValueError as exc:
+            raise ValueError("invalid library cursor") from exc
+        total = len(entries)
+        return {
+            "path": relative_path(settings, directory),
+            "entries": entries[offset : offset + limit],
+            "total": total,
+            "next_cursor": str(offset + limit) if offset + limit < total else None,
+        }
 
     @app.get("/api/file")
     def file(path: str):
@@ -313,7 +657,7 @@ def create_app(
         existing = service.store.get(identity)
         if existing is None:
             raise HTTPException(404, "job not found")
-        if existing["status"] in {"completed", "failed"}:
+        if existing["status"] in {"completed", "failed", "cancelled"}:
             raise HTTPException(409, f"job is already {existing['status']}")
         return service.cancel(identity)
 

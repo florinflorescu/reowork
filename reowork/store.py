@@ -5,6 +5,7 @@ import logging
 import sqlite3
 from collections import Counter
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
 from reowork.config import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS
@@ -106,6 +107,19 @@ class Store:
                 CREATE TABLE IF NOT EXISTS maintenance (
                     key TEXT PRIMARY KEY, value TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS runtime_settings (
+                    key TEXT PRIMARY KEY, value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS camera_profiles (
+                    camera_id TEXT PRIMARY KEY, settings TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS camera_health (
+                    camera_id TEXT PRIMARY KEY, received_at TEXT, analyzed_at TEXT, error TEXT
+                );
+                CREATE TABLE IF NOT EXISTS watcher_files (
+                    root TEXT NOT NULL, path TEXT NOT NULL, stamp TEXT NOT NULL,
+                    state TEXT NOT NULL, PRIMARY KEY(root,path)
+                );
                 CREATE TABLE IF NOT EXISTS application_settings (
                     id INTEGER PRIMARY KEY CHECK (id = 1),
                     analyze_videos INTEGER NOT NULL CHECK (analyze_videos IN (0, 1))
@@ -117,6 +131,15 @@ class Store:
                 db.execute(
                     "UPDATE snapshot_detections SET created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
                 )
+            history_columns = {
+                row["name"] for row in db.execute("PRAGMA table_info(camera_analyses)")
+            }
+            for name, default in (("timezone", "UTC"), ("capture_time_source", "camera_clock")):
+                if name not in history_columns:
+                    db.execute(
+                        f"ALTER TABLE camera_analyses ADD COLUMN {name} "
+                        f"TEXT NOT NULL DEFAULT '{default}'"
+                    )
             if (
                 not {"camera_analyses", "camera_registry"} <= existing_tables
                 or db.execute(
@@ -135,7 +158,8 @@ class Store:
                         and path.suffix.lower() in IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
                     ):
                         db.execute(
-                            "INSERT OR IGNORE INTO camera_analyses VALUES (?,?,?)",
+                            "INSERT OR IGNORE INTO camera_analyses"
+                            "(job_id,camera_id,captured_at) VALUES (?,?,?)",
                             (row["id"], camera, camera_capture(path)[1]),
                         )
                         if row["kind"] != "video" and path.suffix.lower() in IMAGE_EXTENSIONS:
@@ -174,6 +198,109 @@ class Store:
             ).fetchone()
         return bool(row["analyze_videos"]) if row is not None else default
 
+    def runtime_settings(self) -> dict:
+        with self.connection() as db:
+            return {
+                row[0]: json.loads(row[1]) for row in db.execute("SELECT * FROM runtime_settings")
+            }
+
+    def save_runtime_settings(self, values: dict):
+        with self.connection() as db:
+            db.executemany(
+                "INSERT OR REPLACE INTO runtime_settings VALUES (?,?)",
+                [(key, json.dumps(value)) for key, value in values.items()],
+            )
+            if "analyze_videos" in values:
+                db.execute(
+                    "INSERT INTO application_settings VALUES (1,?) "
+                    "ON CONFLICT(id) DO UPDATE SET analyze_videos=excluded.analyze_videos",
+                    (int(values["analyze_videos"]),),
+                )
+
+    def camera_profiles(self) -> dict:
+        with self.connection() as db:
+            return {
+                row[0]: json.loads(row[1]) for row in db.execute("SELECT * FROM camera_profiles")
+            }
+
+    def watcher_file(self, root: Path, path: Path):
+        with self.connection() as db:
+            row = db.execute(
+                "SELECT stamp,state FROM watcher_files WHERE root=? AND path=?",
+                (str(root), str(path)),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def recover_watcher_files(self, root: Path):
+        with self.connection() as db:
+            db.execute(
+                "UPDATE watcher_files SET state='deferred' WHERE root=? AND state='pending'",
+                (str(root),),
+            )
+
+    def record_watcher_file(self, root: Path, path: Path, stamp, state: str):
+        with self.connection() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO watcher_files VALUES (?,?,?,?)",
+                (str(root), str(path), json.dumps(stamp), state),
+            )
+
+    def deferred_sources(self, root: Path, limit: int) -> list[Path]:
+        with self.connection() as db:
+            return [
+                Path(row[0])
+                for row in db.execute(
+                    "SELECT path FROM watcher_files WHERE root=? AND state='deferred' "
+                    "ORDER BY rowid LIMIT ?",
+                    (str(root), limit),
+                )
+            ]
+
+    def deferred_count(self, root: Path) -> int:
+        with self.connection() as db:
+            return db.execute(
+                "SELECT count(*) FROM watcher_files WHERE root=? AND state='deferred'", (str(root),)
+            ).fetchone()[0]
+
+    def remove_deferred_source(self, root: Path, path: Path):
+        with self.connection() as db:
+            db.execute(
+                "DELETE FROM watcher_files WHERE root=? AND path=? AND state='deferred'",
+                (str(root), str(path)),
+            )
+
+    def set_camera_profile(self, camera: str, values: dict):
+        profile = {**self.camera_profiles().get(camera, {}), **values}
+        with self.connection() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO camera_profiles VALUES (?,?)", (camera, json.dumps(profile))
+            )
+
+    def camera_health(self) -> dict:
+        with self.connection() as db:
+            return {
+                row["camera_id"]: dict(row) for row in db.execute("SELECT * FROM camera_health")
+            }
+
+    def record_camera_health(self, camera: str, *, received=False, analyzed=False, error=None):
+        with self.connection() as db:
+            db.execute("INSERT OR IGNORE INTO camera_health(camera_id) VALUES (?)", (camera,))
+            if received:
+                timestamp = received if isinstance(received, str) else datetime.now(UTC).isoformat()
+                db.execute(
+                    "UPDATE camera_health SET received_at=max(coalesce(received_at,?),?) "
+                    "WHERE camera_id=?",
+                    (timestamp, timestamp, camera),
+                )
+            if analyzed:
+                db.execute(
+                    "UPDATE camera_health SET analyzed_at="
+                    "strftime('%Y-%m-%dT%H:%M:%fZ','now'),error=NULL WHERE camera_id=?",
+                    (camera,),
+                )
+            if error is not None:
+                db.execute("UPDATE camera_health SET error=? WHERE camera_id=?", (error, camera))
+
     def set_video_analysis_enabled(self, enabled: bool):
         with self.connection() as db:
             db.execute(
@@ -198,6 +325,9 @@ class Store:
                 "UPDATE jobs SET status='failed', stage='failed', "
                 "error='Application stopped before processing finished; select the file to retry' "
                 "WHERE status IN ('queued','running')"
+            )
+            db.execute(
+                "UPDATE jobs SET status='cancelled',stage='cancelled' WHERE status='cancelling'"
             )
 
     @staticmethod
@@ -257,10 +387,38 @@ class Store:
             )
 
     def camera_history(
-        self, camera: str, limit: int = 20, cursor: str | None = None
+        self,
+        camera: str,
+        limit: int = 20,
+        cursor: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
+        category: ActivityCategory = "all",
+        status: str | None = None,
+        changes_only: bool = False,
     ) -> CameraAnalysisPage:
         values = [camera]
         before = ""
+        filters = ""
+        for boundary, operator in ((start, ">="), (end, "<=")):
+            if boundary:
+                filters += f" AND substr(a.captured_at,1,8){operator}?"
+                values.append(boundary.replace("-", ""))
+        if status:
+            filters += " AND j.status=?"
+            values.append(status)
+        if changes_only:
+            filters += (
+                " AND EXISTS(SELECT 1 FROM changes c WHERE c.job_id=j.id "
+                "AND c.kind IN ('appeared','disappeared','moved'))"
+            )
+        labels = ACTIVITY_LABELS[category]
+        if labels:
+            filters += (
+                " AND EXISTS(SELECT 1 FROM detections d WHERE d.job_id=j.id "
+                f"AND d.label IN ({','.join('?' for _ in labels)}))"
+            )
+            values.extend(labels)
         if cursor is not None:
             try:
                 position = json.loads(base64.b64decode(cursor, altchars=b"-_", validate=True))
@@ -278,14 +436,17 @@ class Store:
             rows = db.execute(
                 f"""
                 SELECT j.id,j.kind,j.source,j.status,j.progress,j.stage,j.error,
-                    j.created_at,a.captured_at,
+                    j.created_at,a.captured_at,a.timezone,a.capture_time_source,
                     coalesce(json_array_length(j.result,'$.investigation.snapshots'),0)
                         AS snapshots,
                     CASE WHEN j.status='completed' AND
                         (j.kind='video' OR json_type(j.result,'$.investigation.video')='object')
-                        THEN 1 ELSE 0 END AS has_video
+                        THEN 1 ELSE 0 END AS has_video,
+                    CASE WHEN j.status='completed' THEN
+                        (SELECT key FROM json_each(json_extract(j.result,'$.artifacts'))
+                         WHERE value LIKE '%.jpg' LIMIT 1) ELSE NULL END AS artifact
                 FROM camera_analyses a JOIN jobs j ON j.id=a.job_id
-                WHERE a.camera_id=? {before}
+                WHERE a.camera_id=? {filters} {before}
                 ORDER BY a.captured_at DESC,j.created_at DESC,j.id DESC LIMIT ?
                 """,
                 [*values, limit + 1],
@@ -307,9 +468,11 @@ class Store:
         with self.connection() as db:
             for camera in db.execute("SELECT camera_id FROM camera_registry").fetchall():
                 row = db.execute(
-                    "SELECT * FROM camera_detection_summaries "
-                    "WHERE camera_id=? AND category=? "
-                    "ORDER BY captured_at DESC,created_at DESC,job_id DESC LIMIT 1",
+                    "SELECT s.*,a.timezone,a.capture_time_source "
+                    "FROM camera_detection_summaries s "
+                    "LEFT JOIN camera_analyses a ON a.job_id=s.job_id "
+                    "WHERE s.camera_id=? AND s.category=? "
+                    "ORDER BY s.captured_at DESC,s.created_at DESC,s.job_id DESC LIMIT 1",
                     (camera[0], category),
                 ).fetchone()
                 if row is not None:
@@ -330,6 +493,8 @@ class Store:
                             detections=[
                                 ObjectCount(**item) for item in json.loads(row["detections"])
                             ],
+                            timezone=row["timezone"] or "UTC",
+                            capture_time_source=row["capture_time_source"] or "camera_clock",
                         )
                     )
         return sorted(
@@ -342,7 +507,10 @@ class Store:
     def _index_camera_detections(db: sqlite3.Connection, result: Analysis, created_at: str):
         db.execute("DELETE FROM camera_detection_summaries WHERE job_id=?", (result.id,))
         source = PurePosixPath(result.source)
-        camera = mask_camera(source)
+        indexed = db.execute(
+            "SELECT camera_id,captured_at FROM camera_analyses WHERE job_id=?", (result.id,)
+        ).fetchone()
+        camera = indexed["camera_id"] if indexed else mask_camera(source)
         if (
             result.kind not in ("image", "compare")
             or camera is None
@@ -361,12 +529,12 @@ class Store:
         for path_string, detections, artifact in snapshots:
             path = PurePosixPath(path_string)
             if (
-                mask_camera(path) != camera
+                (mask_camera(path) is not None and mask_camera(path) != camera)
                 or path.parent != source.parent
                 or path.suffix.lower() not in IMAGE_EXTENSIONS
             ):
                 continue
-            captured_at = camera_capture(path)[1]
+            captured_at = camera_capture(path)[1] or (indexed["captured_at"] if indexed else None)
             if captured_at is None:
                 raise ValueError(f"missing camera capture timestamp: {path}")
             counts = Counter(detection.label for detection in detections)
@@ -476,7 +644,8 @@ class Store:
                 dict(row)
                 for row in db.execute(
                     "SELECT id,source FROM jobs WHERE created_at<? "
-                    "AND status IN ('completed','failed') AND source NOT LIKE 'gmail/%'",
+                    "AND status IN ('completed','failed','cancelled') "
+                    "AND source NOT LIKE 'gmail/%'",
                     (cutoff,),
                 )
             ]
@@ -578,7 +747,18 @@ class Store:
                 return job
         return None
 
-    def create(self, job_id: str, fingerprint: str, kind: str, source: str, reference: str | None):
+    def create(
+        self,
+        job_id: str,
+        fingerprint: str,
+        kind: str,
+        source: str,
+        reference: str | None,
+        camera: str | None = None,
+        captured_at: str | None = None,
+        timezone: str = "UTC",
+        capture_time_source: str | None = None,
+    ):
         with self.connection() as db:
             db.execute(
                 "INSERT INTO jobs (id,fingerprint,kind,source,reference,status) "
@@ -586,11 +766,20 @@ class Store:
                 (job_id, fingerprint, kind, source, reference, "queued"),
             )
             path = PurePosixPath(source)
-            camera = mask_camera(path)
+            camera = camera or mask_camera(path)
             if kind in ("image", "compare", "video") and camera is not None:
                 db.execute(
-                    "INSERT INTO camera_analyses VALUES (?,?,?)",
-                    (job_id, camera, camera_capture(path)[1]),
+                    "INSERT INTO camera_analyses"
+                    "(job_id,camera_id,captured_at,timezone,capture_time_source) "
+                    "VALUES (?,?,?,?,?)",
+                    (
+                        job_id,
+                        camera,
+                        captured_at or camera_capture(path)[1],
+                        timezone,
+                        capture_time_source
+                        or ("camera_clock" if camera_capture(path)[0] else "file_mtime"),
+                    ),
                 )
             if kind in ("image", "compare") and camera is not None:
                 db.execute(
@@ -602,8 +791,17 @@ class Store:
     def progress(self, job_id: str, value: float, stage: str):
         with self.connection() as db:
             db.execute(
-                "UPDATE jobs SET status='running', progress=?, stage=? WHERE id=?",
+                "UPDATE jobs SET status='running', progress=?, stage=? WHERE id=? "
+                "AND status NOT IN ('cancelling','cancelled')",
                 (min(0.99, max(0, value)), stage, job_id),
+            )
+
+    def cancelled(self, job_id: str, error: str = "Cancelled by user", running=False):
+        status = "cancelling" if running else "cancelled"
+        with self.connection() as db:
+            db.execute(
+                "UPDATE jobs SET status=?,stage=?,error=? WHERE id=?",
+                (status, status, error, job_id),
             )
 
     def fail(self, job_id: str, error: str):

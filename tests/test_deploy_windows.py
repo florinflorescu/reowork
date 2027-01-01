@@ -3,6 +3,7 @@ import importlib.util
 import subprocess
 import sys
 import tarfile
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -28,6 +29,8 @@ def release_tree(tmp_path):
         "README.md": "ReoWork",
         "scripts/install-windows.ps1": "Write-Host 'install'",
         "scripts/start-windows.ps1": "Write-Host 'start'",
+        "scripts/launch-windows.cmd": "@echo off",
+        "scripts/diagnose-windows.ps1": "Write-Host 'diagnose'",
         "yolo26s.pt": "model",
         "config.yaml": "private config",
         "local-config/gmail.json": "secret",
@@ -61,6 +64,8 @@ def test_clean_archive_includes_runtime_but_excludes_private_data(release_tree, 
         "README.md",
         "scripts/install-windows.ps1",
         "scripts/start-windows.ps1",
+        "scripts/launch-windows.cmd",
+        "scripts/diagnose-windows.ps1",
         "yolo26s.pt",
     }
 
@@ -72,7 +77,12 @@ def test_archive_requires_built_ui(release_tree, tmp_path):
 
 
 def test_archive_rejects_symlinked_assets(release_tree, tmp_path):
-    (release_tree / "web/dist/secret.js").symlink_to(release_tree / "local-config/gmail.json")
+    try:
+        (release_tree / "web/dist/secret.js").symlink_to(release_tree / "local-config/gmail.json")
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("File symlinks require Windows privileges; junctions tested separately")
+        raise
     with pytest.raises(ValueError, match="symlink"):
         deploy.build_archive(release_tree, tmp_path / "release.tar.gz")
 
@@ -88,6 +98,7 @@ def test_remote_paths_are_literal_and_command_is_encoded():
     assert script in wrapped
     assert "[Console]::Error.WriteLine($_.Exception.Message)" in wrapped
     assert path not in command
+    assert "ReparsePoint" in script
 
 
 @pytest.mark.parametrize("fail_scp", [False, True])
@@ -163,3 +174,43 @@ def test_application_update_overwrites_code_but_preserves_local_files(release_tr
     assert (target / "web/dist/index.html").is_file()
     for name, content in local_files.items():
         assert (target / name).read_text() == content
+
+
+def test_local_package_needs_no_ssh_or_node_and_never_overwrites(
+    release_tree, tmp_path, monkeypatch
+):
+    destination = tmp_path / "Reo Work.zip"
+    monkeypatch.setattr(deploy, "__file__", str(release_tree / "scripts/deploy_windows.py"))
+    monkeypatch.setattr(deploy.shutil, "which", lambda _: None)
+    monkeypatch.setattr(
+        sys, "argv", ["deploy_windows.py", "--package", str(destination), "--skip-build"]
+    )
+    deploy.main()
+    original = destination.read_bytes()
+    with zipfile.ZipFile(destination) as package:
+        assert "scripts/launch-windows.cmd" in package.namelist()
+        assert "web/dist/index.html" in package.namelist()
+        assert "config.yaml" not in package.namelist()
+        assert not any("node_modules" in name for name in package.namelist())
+    with pytest.raises(SystemExit):
+        deploy.main()
+    assert destination.read_bytes() == original
+
+
+def test_package_rejects_linked_parent_of_required_file(release_tree, tmp_path):
+    scripts = release_tree / "scripts"
+    scripts.rename(release_tree / "real-scripts")
+    try:
+        scripts.symlink_to(release_tree / "real-scripts", target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Directory symlinks unavailable; junctions tested in Windows smoke")
+        raise
+    with pytest.raises(ValueError, match="symlink"):
+        deploy.build_archive(release_tree, tmp_path / "release.zip")
+
+
+@pytest.mark.parametrize("name", ["private:secret.js", "CON.js", "trailing.", "bad?.js"])
+def test_archive_rejects_windows_unsafe_names(tmp_path, name):
+    with pytest.raises(ValueError, match="Unsupported Windows archive path"):
+        deploy.archive_name(tmp_path, tmp_path / "web/dist" / name)

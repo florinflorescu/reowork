@@ -75,6 +75,19 @@ export interface Camera {
   build_video?: boolean;
   source: string | null;
   has_mask: boolean;
+  last_received_at?: string | null;
+  last_received_at_source?: "file_mtime";
+  last_analyzed_at?: string | null;
+  last_matching_at?: string | null;
+  error?: string | null;
+  status?: "healthy" | "stale" | "offline" | "unknown";
+  timezone?: string;
+  source_folder?: string | null;
+  profile?: string;
+  confidence?: number;
+  inference_size?: number;
+  categories?: string[];
+  tile_size?: number | null;
 }
 
 export interface Job {
@@ -82,7 +95,7 @@ export interface Job {
   kind: Analysis["kind"];
   source: string;
   reference: string | null;
-  status: "queued" | "running" | "completed" | "failed";
+  status: "queued" | "running" | "cancelling" | "cancelled" | "completed" | "failed";
   progress: number;
   stage: string;
   error: string | null;
@@ -105,6 +118,32 @@ export interface CameraAnalysis {
   error: string | null;
   snapshots: number;
   has_video: boolean;
+  artifact?: string | null;
+  capture_time_source?: "camera_clock" | "file_mtime";
+  timezone?: string;
+}
+
+export interface Config {
+  workspace: string;
+  workspace_path?: string;
+  output_path?: string;
+  watch_enabled: boolean;
+  analyze_videos: boolean;
+  setup_complete?: boolean;
+  retention_enabled?: boolean;
+  source_retention_enabled?: boolean;
+  retention_days?: number;
+  source_retention_days?: number;
+}
+
+export interface Health {
+  checked_at: string;
+  source: { path: string; accessible: boolean; watch_enabled: boolean; pending: number;
+    last_received_at?: string | null; last_received_at_source?: "file_mtime";
+    last_analyzed_at?: string | null; error?: string | null };
+  device: { configured: string; active: string; cuda_available: boolean; gpu_name?: string | null };
+  queue: { queued: number; running: number; capacity: number };
+  encoder: { configured: string; active?: string; available?: boolean; error?: string | null };
 }
 
 export interface CameraAnalysisPage {
@@ -141,5 +180,7 @@ export interface CameraDetection {
   captured_at: string;
   created_at: string;
   artifact?: string;
+  capture_time_source?: "camera_clock" | "file_mtime";
+  timezone?: string;
   detections: { label: string; count: number }[];
 }

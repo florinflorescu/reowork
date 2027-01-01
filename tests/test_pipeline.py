@@ -173,13 +173,13 @@ def test_running_job_cancellation_prevents_completion(
     job = service.submit(kind, after, before if kind == "compare" else None)
     try:
         assert started.wait(5)
-        assert service.cancel(job["id"])["status"] == "running"
+        assert service.cancel(job["id"])["status"] == "cancelling"
     finally:
         release.set()
     with pytest.raises(RuntimeError, match="Cancelled by user"):
         service.wait(job["id"])
     cancelled = service.store.get(job["id"])
-    assert cancelled["status"] == "failed"
+    assert cancelled["status"] == "cancelled"
     assert cancelled["result"] is None
     assert detector.calls == (1 if phase == "detection" or kind == "image" else 2)
     assert service.futures == {}

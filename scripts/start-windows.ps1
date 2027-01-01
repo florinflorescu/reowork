@@ -22,15 +22,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $root "config.yaml"))) {
 
 Push-Location $root
 try {
-    $python = Join-Path $root ".venv\Scripts\python.exe"
-    & $python -c "import torch; print('Compute:', torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU', f'(torch {torch.__version__})')"
-    & $python -m reowork.ffmpeg
-    if ($LASTEXITCODE -ne 0) {
-        Write-Warning "Video encoding is unavailable. Images still work; fix the FFmpeg error above before analyzing videos."
-    }
-    if (-not (Test-Path -LiteralPath (Join-Path $root "web\dist"))) {
-        Write-Warning "web\dist is missing; the API will run, but '/' returns 503 until the UI is built ('cd web; npm ci; npm run build')."
-    }
+    & (Join-Path $PSScriptRoot "diagnose-windows.ps1")
     $arguments = @("--config", "config.yaml", "serve", "--port", "$Port")
     if ($ListenAddress) {
         $arguments += @("--host", $ListenAddress)

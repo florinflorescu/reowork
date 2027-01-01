@@ -117,6 +117,8 @@ class CameraDetection(BaseModel):
     created_at: str
     detections: list[ObjectCount]
     artifact: str = "annotated"
+    capture_time_source: Literal["camera_clock", "file_mtime"] = "camera_clock"
+    timezone: str = "UTC"
 
 
 class CameraAnalysis(BaseModel):
@@ -126,12 +128,15 @@ class CameraAnalysis(BaseModel):
     folder: str
     captured_at: str
     created_at: str
-    status: Literal["queued", "running", "completed", "failed"]
+    status: Literal["queued", "running", "cancelling", "cancelled", "completed", "failed"]
     progress: float
     stage: str
     error: str | None
     snapshots: int
     has_video: bool
+    artifact: str | None = None
+    capture_time_source: Literal["camera_clock", "file_mtime"] = "camera_clock"
+    timezone: str = "UTC"
 
 
 class CameraAnalysisPage(BaseModel):
@@ -144,7 +149,7 @@ class JobSummary(BaseModel):
     kind: Literal["image", "compare", "video"]
     source: str
     reference: str | None
-    status: Literal["queued", "running", "completed", "failed"]
+    status: Literal["queued", "running", "cancelling", "cancelled", "completed", "failed"]
     progress: float
     stage: str
     error: str | None
