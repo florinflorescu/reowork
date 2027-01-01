@@ -124,16 +124,20 @@ def create_app(
 
     @app.get("/api/config")
     def config(request: Request):
+        service = request.app.state.service
         return {
             "workspace": settings.workspace.name,
             "watch_enabled": settings.watch_enabled,
             "reference_mode": settings.reference_mode,
             "model": settings.model,
+            "video_encoder": settings.video_encoder,
+            "device": service.device_info(),
+            "queue_depth": service.queue_depth(),
             "analyze_videos": settings.analyze_videos,
             "retention": {
                 "enabled": settings.retention_enabled,
                 "days": RETENTION_DAYS,
-                **request.app.state.service.store.retention_status(),
+                **service.store.retention_status(),
             },
         }
 
@@ -302,6 +306,16 @@ def create_app(
         if result is None:
             raise HTTPException(404, "job not found")
         return result
+
+    @app.post("/api/jobs/{identity}/cancel", status_code=202)
+    def cancel_job(identity: str, request: Request):
+        service = request.app.state.service
+        existing = service.store.get(identity)
+        if existing is None:
+            raise HTTPException(404, "job not found")
+        if existing["status"] in {"completed", "failed"}:
+            raise HTTPException(409, f"job is already {existing['status']}")
+        return service.cancel(identity)
 
     @app.get("/api/jobs/{identity}/artifacts/{name}")
     def artifact(identity: str, name: str, request: Request):

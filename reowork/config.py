@@ -45,6 +45,8 @@ class Settings(BaseModel):
     inference_size: int = Field(default=1280, ge=320, le=4096)
     confidence: float = Field(default=0.35, gt=0, le=1)
     device: str = "cpu"
+    half: bool | None = None
+    video_encoder: Literal["libx264", "nvenc", "auto"] = "libx264"
     reference_mode: Literal["previous", "fixed"] = "previous"
     reference_image: Path | None = None
     stable_seconds: float = Field(default=3, gt=0)

@@ -64,6 +64,7 @@ def encoder_command(
     *,
     image_sequence: Path | None = None,
     crf: int = 23,
+    encoder: str = "libx264",
 ) -> list[str]:
     inputs = (
         ["-framerate", str(fps), "-start_number", "0", "-i", str(image_sequence)]
@@ -87,6 +88,10 @@ def encoder_command(
         if image_sequence is not None
         else "pad=ceil(iw/2)*2:ceil(ih/2)*2"
     )
+    if encoder == "h264_nvenc":
+        codec_args = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", str(crf)]
+    else:
+        codec_args = ["-c:v", "libx264", "-preset", "fast", "-crf", str(crf)]
     return [
         executable,
         "-hide_banner",
@@ -95,12 +100,7 @@ def encoder_command(
         "-y",
         *inputs,
         "-an",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "fast",
-        "-crf",
-        str(crf),
+        *codec_args,
         "-vf",
         resize,
         "-pix_fmt",
@@ -122,25 +122,49 @@ def encoding_error(diagnostics: bytes, code: int | None) -> str:
     )
 
 
-def check_ffmpeg() -> str:
-    executable = find_ffmpeg()
+def _test_encode(executable: str, encoder: str) -> None:
+    # NVENC has minimum frame dimensions that exceed the tiny software-encoder probe.
+    size = 256 if encoder == "h264_nvenc" else 16
     with tempfile.TemporaryDirectory(prefix="reowork-ffmpeg-") as temporary:
         destination = Path(temporary) / "encoding-test.mp4"
         try:
             result = subprocess.run(
-                encoder_command(executable, 16, 16, 1, destination),
-                input=bytes(16 * 16 * 3),
+                encoder_command(executable, size, size, 1, destination, encoder=encoder),
+                input=bytes(size * size * 3),
                 capture_output=True,
                 timeout=30,
             )
         except subprocess.TimeoutExpired as exc:
-            raise RuntimeError("FFmpeg H.264 encoding check timed out after 30 seconds") from exc
+            raise RuntimeError(
+                f"FFmpeg {encoder} encoding check timed out after 30 seconds"
+            ) from exc
         except OSError as exc:
             raise RuntimeError(f"Unable to run FFmpeg at {executable}: {exc}") from exc
         if result.returncode:
             raise RuntimeError(encoding_error(result.stderr, result.returncode))
         if not destination.is_file() or destination.stat().st_size == 0:
-            raise RuntimeError("FFmpeg did not produce the H.264 test video")
+            raise RuntimeError(f"FFmpeg did not produce the {encoder} test video")
+
+
+def resolve_video_encoder(preference: str = "libx264", executable: str | None = None) -> str:
+    if preference == "libx264":
+        return "libx264"
+    ffmpeg_bin = executable or find_ffmpeg()
+    if preference == "nvenc":
+        _test_encode(ffmpeg_bin, "h264_nvenc")
+        return "h264_nvenc"
+    if preference == "auto":
+        try:
+            _test_encode(ffmpeg_bin, "h264_nvenc")
+            return "h264_nvenc"
+        except RuntimeError:
+            return "libx264"
+    return "libx264"
+
+
+def check_ffmpeg() -> str:
+    executable = find_ffmpeg()
+    _test_encode(executable, "libx264")
     return executable
 
 

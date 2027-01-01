@@ -2,6 +2,7 @@ import errno
 import math
 import subprocess
 import tempfile
+import threading
 from collections.abc import Callable
 from pathlib import Path
 
@@ -12,6 +13,10 @@ from reowork.detector import Detector
 from reowork.ffmpeg import encoder_command, encoding_error, find_ffmpeg
 from reowork.models import Track
 from reowork.report import draw_detections, draw_trail
+
+
+class JobCancelledError(RuntimeError):
+    """Raised when an in-flight analysis job is cancelled cooperatively."""
 
 
 def _pipe_error(process, errors, cause: OSError):
@@ -31,6 +36,9 @@ def track_video(
     destination: Path,
     detector: Detector,
     progress: Callable[[float, str], None],
+    *,
+    encoder: str = "libx264",
+    cancel: threading.Event | None = None,
 ) -> tuple[list[Track], int, float]:
     ffmpeg = find_ffmpeg()
     capture = cv2.VideoCapture(str(source))
@@ -52,11 +60,13 @@ def track_video(
         count = 0
         with tempfile.TemporaryFile() as errors:
             process = subprocess.Popen(
-                encoder_command(ffmpeg, width, height, fps, temporary),
+                encoder_command(ffmpeg, width, height, fps, temporary, encoder=encoder),
                 stdin=subprocess.PIPE,
                 stderr=errors,
             )
             while ok:
+                if cancel is not None and cancel.is_set():
+                    raise JobCancelledError("Cancelled by user")
                 detections = detector.track(frame)
                 canvas = draw_detections(frame, detections)
                 for detection in detections:

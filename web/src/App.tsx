@@ -159,6 +159,14 @@ export function App() {
   const [savingSettings, setSavingSettings] = useState(false);
   const [settingsError, setSettingsError] = useState("");
   const [retention, setRetention] = useState<{ enabled: boolean; error?: string | null } | null>(null);
+  const [deviceInfo, setDeviceInfo] = useState<{
+    configured: string;
+    active: string;
+    cuda_available: boolean;
+    gpu_name?: string | null;
+  } | null>(null);
+  const [queueDepth, setQueueDepth] = useState<number | null>(null);
+  const [cancellingJob, setCancellingJob] = useState(false);
   const [mode, setMode] = useState<"single" | "compare">("single");
   const [before, setBefore] = useState("");
   const [after, setAfter] = useState("");
@@ -230,6 +238,8 @@ export function App() {
   useEffect(() => {
     const controller = new AbortController();
     api<{ workspace: string; watch_enabled: boolean; analyze_videos: boolean;
+      device?: { configured: string; active: string; cuda_available: boolean; gpu_name?: string | null };
+      queue_depth?: number;
       retention?: { enabled: boolean; error?: string | null } }>(
       "/api/config", { signal: controller.signal },
     )
@@ -238,6 +248,8 @@ export function App() {
         setWorkspace(config.workspace); setWatching(config.watch_enabled);
         setAnalyzeVideos(config.analyze_videos); setSettingsLoaded(true);
         setRetention(config.retention ?? null);
+        setDeviceInfo(config.device ?? null);
+        setQueueDepth(typeof config.queue_depth === "number" ? config.queue_depth : null);
       })
       .catch(error => { if (!controller.signal.aborted) setBrowseError(message(error)); });
     return () => controller.abort();
@@ -472,6 +484,10 @@ export function App() {
             : "Video analysis is off. Files and emails are kept."}</small>
           {savingSettings && <small role="status">Saving settings...</small>}
           {settingsError && <p role="alert" className="error">{settingsError}</p>}
+          {deviceInfo && <small>Compute device: {deviceInfo.gpu_name
+            ? `${deviceInfo.gpu_name} (${deviceInfo.active})`
+            : deviceInfo.active.toUpperCase()}
+            {queueDepth !== null ? ` · Queue: ${queueDepth}` : ""}</small>}
           {retention?.enabled && <small>Daily cleanup permanently deletes FTP pictures and analysis
             outputs older than 48 hours. Masks and camera settings are kept.</small>}
           {retention?.error && <p role="alert" className="error">
@@ -545,6 +561,16 @@ export function App() {
           <div><span className="spinner" /><strong>{submitting ? "Starting analysis…" : job?.stage}</strong>
             <span>{Math.round((job?.progress ?? 0) * 100)}%</span></div>
           <progress value={job?.progress ?? 0} max={1} />
+          {job && (job.status === "queued" || job.status === "running") && <button
+            disabled={cancellingJob}
+            onClick={() => {
+              setCancellingJob(true);
+              api(`/api/jobs/${job.id}/cancel`, { method: "POST" })
+                .catch(error => setAnalysisError(message(error)))
+                .finally(() => setCancellingJob(false));
+            }}>
+            {cancellingJob ? "Cancelling…" : "Cancel"}
+          </button>}
           <small>The first run may download model weights. Processing stays on this computer.</small>
         </div>}
         {source ? <section className="viewer" ref={viewer}>

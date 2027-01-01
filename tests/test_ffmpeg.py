@@ -176,3 +176,36 @@ def test_unrelated_detector_io_error_is_not_mislabeled_as_encoder_failure(
     monkeypatch.setattr(detector, "track", fail)
     with pytest.raises(OSError, match="detector input failed"):
         tracker.track_video(clip, tmp_path / "annotated.mp4", detector, lambda value, stage: None)
+
+
+def test_encoder_command_supports_nvenc_and_auto_fallback(monkeypatch, tmp_path):
+    cmd = ffmpeg.encoder_command("ffmpeg", 64, 64, 10, tmp_path / "out.mp4", encoder="h264_nvenc")
+    assert cmd[cmd.index("-c:v") + 1] == "h264_nvenc"
+    assert "-cq" in cmd
+
+    def fail_nvenc(executable, encoder):
+        if encoder == "h264_nvenc":
+            raise RuntimeError("No NVENC device")
+
+    monkeypatch.setattr(ffmpeg, "_test_encode", fail_nvenc)
+    assert ffmpeg.resolve_video_encoder("libx264", "ffmpeg") == "libx264"
+    assert ffmpeg.resolve_video_encoder("auto", "ffmpeg") == "libx264"
+    with pytest.raises(RuntimeError, match="No NVENC device"):
+        ffmpeg.resolve_video_encoder("nvenc", "ffmpeg")
+
+
+@pytest.mark.parametrize("preference", ["nvenc", "auto"])
+def test_nvenc_probe_uses_a_frame_large_enough_for_hardware(monkeypatch, preference):
+    def encode(command, **kwargs):
+        assert command[command.index("-c:v") + 1] == "h264_nvenc"
+        width, height = map(int, command[command.index("-video_size") + 1].split("x"))
+        assert len(kwargs["input"]) == width * height * 3
+        if width < 145:
+            return subprocess.CompletedProcess(
+                command, 1, stderr=b"Frame Dimension less than the minimum supported value"
+            )
+        Path(command[-1]).write_bytes(b"encoded")
+        return subprocess.CompletedProcess(command, 0, stderr=b"")
+
+    monkeypatch.setattr(ffmpeg.subprocess, "run", encode)
+    assert ffmpeg.resolve_video_encoder(preference, "ffmpeg") == "h264_nvenc"

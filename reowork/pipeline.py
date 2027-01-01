@@ -13,6 +13,8 @@ import cv2
 from reowork.compare import compare
 from reowork.config import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, Settings
 from reowork.detector import Detector, YoloDetector
+from reowork.detector import device_info as resolve_device_info
+from reowork.ffmpeg import find_ffmpeg, resolve_video_encoder
 from reowork.files import relative_path, workspace_path
 from reowork.investigation import LOOKBACK_SECONDS, capture_time, investigation_paths
 from reowork.masks import Mask, MaskStore, filter_detections, mask_camera
@@ -21,7 +23,7 @@ from reowork.report import save_report, save_snapshot_annotation
 from reowork.retention import clean_old_files
 from reowork.snapshot_video import VIDEO_POLICY, build_snapshot_video
 from reowork.store import Store
-from reowork.tracker import track_video
+from reowork.tracker import JobCancelledError, track_video
 
 logger = logging.getLogger(__name__)
 Kind = Literal["image", "compare", "video"]
@@ -52,9 +54,31 @@ class AnalysisService:
         self.lock = threading.RLock()
         self.futures: dict[str, Future] = {}
         self.job_inputs: dict[str, list[Path]] = {}
+        self.cancel_events: dict[str, threading.Event] = {}
 
     def close(self):
         self.executor.shutdown(wait=True)
+
+    def device_info(self) -> dict:
+        if hasattr(self.detector, "device_info"):
+            return self.detector.device_info()
+        return resolve_device_info(self.settings.device)
+
+    def queue_depth(self) -> int:
+        with self.lock:
+            return sum(1 for future in self.futures.values() if not future.done())
+
+    def cancel(self, identity: str) -> dict | None:
+        with self.lock:
+            job = self.store.get(identity)
+            if job is None:
+                return None
+            if job["status"] in {"completed", "failed"}:
+                return job
+            event = self.cancel_events.get(identity)
+            if event is not None:
+                event.set()
+            return self.store.get(identity)
 
     def set_video_analysis_enabled(self, enabled: bool):
         with self.lock:
@@ -143,7 +167,10 @@ class AnalysisService:
         )
         self.futures = {k: v for k, v in self.futures.items() if not v.done()}
         self.job_inputs = {k: v for k, v in self.job_inputs.items() if k in self.futures}
+        self.cancel_events = {k: v for k, v in self.cancel_events.items() if k in self.futures}
+        cancel_event = threading.Event()
         self.job_inputs[identity] = inputs
+        self.cancel_events[identity] = cancel_event
         self.futures[identity] = self.executor.submit(
             self._run,
             identity,
@@ -155,6 +182,7 @@ class AnalysisService:
             snapshots,
             [options, model_stamp],
             build_video,
+            cancel_event,
         )
         return self.store.get(identity)
 
@@ -179,6 +207,30 @@ class AnalysisService:
             raise RuntimeError(job["error"])
         return job
 
+    def _detect_cached(
+        self,
+        path: Path,
+        stamp,
+        frame,
+        mask: Mask | None,
+        detection_options: list,
+    ):
+        key = hashlib.sha256(
+            json.dumps(
+                ["snapshot-v1", stamp, detection_options, mask.digest if mask else None],
+                sort_keys=True,
+            ).encode()
+        ).hexdigest()
+        detections = self.store.snapshot_detections(key)
+        if detections is None:
+            detections = filter_detections(
+                self.detector.detect(frame), mask, (frame.shape[1], frame.shape[0])
+            )
+            if signature(path) != stamp:
+                raise ValueError(f"image changed during processing: {path.name}")
+            self.store.save_snapshot_detections(key, detections)
+        return key, detections
+
     def _run(
         self,
         identity: str,
@@ -190,8 +242,11 @@ class AnalysisService:
         snapshots: list[Path] | None,
         detection_options: list,
         build_video: bool,
+        cancel_event: threading.Event | None = None,
     ):
         try:
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError("Cancelled by user")
             with self.lock:
                 if kind == "video" and not self.settings.analyze_videos:
                     raise ValueError("Video analysis is disabled in application settings")
@@ -233,41 +288,55 @@ class AnalysisService:
             frame = None
             if snapshots is not None:
                 frame = self._investigate(
-                    result, inputs, stamps, masks, detection_options, directory
+                    result, inputs, stamps, masks, detection_options, directory, cancel_event
                 )
                 if build_video:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise JobCancelledError("Cancelled by user")
                     self.store.progress(identity, 0.96, "Building snapshot video")
                     result.investigation.video = build_snapshot_video(
                         directory, len(inputs), frame.shape[1], frame.shape[0]
                     )
                     result.artifacts["window-video"] = "window.mp4"
             elif kind == "video":
+                encoder = resolve_video_encoder(self.settings.video_encoder, find_ffmpeg())
                 tracks, count, fps = track_video(
                     path,
                     directory / "annotated.mp4",
                     self.detector,
                     lambda value, stage: self.store.progress(identity, value, stage),
+                    encoder=encoder,
+                    cancel=cancel_event,
                 )
                 result.tracks, result.frame_count, result.fps = tracks, count, fps
                 result.artifacts["annotated"] = "annotated.mp4"
             else:
                 frame = read_image(path)
-                result.detections = filter_detections(
-                    self.detector.detect(frame),
+                _, result.detections = self._detect_cached(
+                    path,
+                    stamps[0],
+                    frame,
                     masks.get(mask_camera(Path(result.source))),
-                    (frame.shape[1], frame.shape[0]),
+                    detection_options,
                 )
+                if cancel_event is not None and cancel_event.is_set():
+                    raise JobCancelledError("Cancelled by user")
                 self.store.progress(identity, 0.6, "Analyzing objects")
                 if ref is not None:
                     before = read_image(ref)
+                    _, ref_detections = self._detect_cached(
+                        ref,
+                        stamps[1],
+                        before,
+                        masks.get(mask_camera(Path(result.reference))),
+                        detection_options,
+                    )
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise JobCancelledError("Cancelled by user")
                     result.comparison = compare(
                         before,
                         frame,
-                        filter_detections(
-                            self.detector.detect(before),
-                            masks.get(mask_camera(Path(result.reference))),
-                            (before.shape[1], before.shape[0]),
-                        ),
+                        ref_detections,
                         result.detections,
                         self.settings,
                     )
@@ -276,12 +345,25 @@ class AnalysisService:
                 raise ValueError(
                     "file changed during processing; select it again after upload completes"
                 )
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError("Cancelled by user")
             save_report(directory, result, frame)
-            self.store.finish(result)
+            with self.lock:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise JobCancelledError("Cancelled by user")
+                self.store.finish(result)
+        except JobCancelledError as exc:
+            logger.info("Analysis %s cancelled", identity)
+            self.store.fail(identity, str(exc))
         except Exception as exc:
             # Background failures must remain visible through the API and the SQLite history.
             logger.exception("Analysis %s failed", identity)
             self.store.fail(identity, f"{type(exc).__name__}: {exc}")
+        finally:
+            with self.lock:
+                self.futures.pop(identity, None)
+                self.job_inputs.pop(identity, None)
+                self.cancel_events.pop(identity, None)
 
     def _investigate(
         self,
@@ -291,6 +373,7 @@ class AnalysisService:
         masks: dict[str, Mask | None],
         detection_options: list,
         directory: Path,
+        cancel_event: threading.Event | None = None,
     ):
         captured = capture_time(paths[-1])
         investigation = Investigation(
@@ -304,23 +387,14 @@ class AnalysisService:
         previous_key = None
         frame = None
         for index, (path, stamp) in enumerate(zip(paths, stamps, strict=True)):
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError("Cancelled by user")
             source = relative_path(self.settings, path)
             mask = masks.get(mask_camera(Path(source)))
             frame = read_image(path)
-            key = hashlib.sha256(
-                json.dumps(
-                    ["snapshot-v1", stamp, detection_options, mask.digest if mask else None],
-                    sort_keys=True,
-                ).encode()
-            ).hexdigest()
-            detections = self.store.snapshot_detections(key)
-            if detections is None:
-                detections = filter_detections(
-                    self.detector.detect(frame), mask, (frame.shape[1], frame.shape[0])
-                )
-                if signature(path) != stamp:
-                    raise ValueError(f"image changed during processing: {path.name}")
-                self.store.save_snapshot_detections(key, detections)
+            key, detections = self._detect_cached(path, stamp, frame, mask, detection_options)
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError("Cancelled by user")
             investigation.snapshots.append(
                 Snapshot(
                     source=source,
