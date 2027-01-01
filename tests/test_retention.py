@@ -21,6 +21,12 @@ from reowork.store import Store
 NOW = datetime(2026, 10, 31, 12, tzinfo=UTC)
 
 
+@pytest.fixture(autouse=True)
+def opt_into_cleanup(settings):
+    settings.retention_enabled = True
+    settings.source_retention_enabled = True
+
+
 def age(path, hours=49):
     timestamp = (NOW - timedelta(hours=hours)).timestamp()
     os.utime(path, (timestamp, timestamp))
@@ -102,7 +108,11 @@ def test_cleanup_removes_expired_jobs_clips_and_caches_but_keeps_camera_configur
         assert db.execute("SELECT count(*) FROM camera_detection_summaries").fetchone()[0] == 0
     with TestClient(create_app(settings, service)) as client:
         assert client.get("/api/activity").json() == []
-        assert client.get("/api/cameras").json() == [
+        camera_rows = client.get("/api/cameras").json()
+        assert [
+            {key: row[key] for key in ("camera_id", "name", "source", "has_mask", "build_video")}
+            for row in camera_rows
+        ] == [
             {
                 "camera_id": "00",
                 "name": "Yard",
@@ -138,6 +148,7 @@ def test_output_inside_workspace_and_unknown_files_are_not_removed(settings, ima
         workspace=settings.workspace,
         output=settings.workspace / ".outputs",
         retention_enabled=False,
+        source_retention_enabled=True,
     )
     store = Store(nested.output)
     kept = write(nested.output / "masks" / "important.jpg")

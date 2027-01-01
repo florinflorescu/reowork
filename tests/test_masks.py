@@ -161,7 +161,11 @@ def test_mask_crud_camera_listing_and_request_validation(settings, service, imag
     with TestClient(create_app(settings, service)) as client:
         url = "/api/masks/00"
         assert client.get(url).status_code == 404
-        assert client.get("/api/cameras").json() == [
+        camera_rows = client.get("/api/cameras").json()
+        assert [
+            {key: row[key] for key in ("camera_id", "name", "source", "has_mask", "build_video")}
+            for row in camera_rows
+        ] == [
             {
                 "camera_id": "00",
                 "name": None,

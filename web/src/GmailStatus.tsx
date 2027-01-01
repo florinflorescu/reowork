@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useCallback, useState } from "react";
 import { api } from "./api";
+import { usePolling } from "./usePolling";
 
 interface Status {
   enabled: boolean;
@@ -13,21 +14,18 @@ interface Status {
 export function GmailStatus() {
   const [status, setStatus] = useState<Status | null>(null);
   const [error, setError] = useState("");
-  useEffect(() => {
-    const controller = new AbortController();
-    const load = () => api<Status>("/api/gmail", { signal: controller.signal })
+  const load = useCallback(async (signal: AbortSignal) => {
+    await api<Status>("/api/gmail", { signal })
       .then(data => {
-        if (!controller.signal.aborted) { setStatus(data); setError(""); }
+        if (!signal.aborted) { setStatus(data); setError(""); }
       })
       .catch(cause => {
-        if (!controller.signal.aborted) {
+        if (!signal.aborted) {
           setError(cause instanceof Error ? cause.message : "Gmail status unavailable");
         }
       });
-    void load();
-    const timer = window.setInterval(() => void load(), 5000);
-    return () => { controller.abort(); window.clearInterval(timer); };
   }, []);
+  usePolling(load, 5000);
   if (error) return <p role="alert" className="error">Gmail status: {error}</p>;
   if (!status?.enabled) return null;
   return <section className="gmail-status" aria-label="Gmail intake">

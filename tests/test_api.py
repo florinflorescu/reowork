@@ -68,7 +68,11 @@ def test_camera_names_persist_without_changing_camera_identity_or_results(
     with TestClient(create_app(settings, service)) as client:
         response = client.patch("/api/cameras/00", json={"name": "  Front yard  "})
         assert response.status_code == 200
-        assert response.json() == {"camera_id": "00", "name": "Front yard", "build_video": False}
+        assert {key: response.json()[key] for key in ("camera_id", "name", "build_video")} == {
+            "camera_id": "00",
+            "name": "Front yard",
+            "build_video": False,
+        }
         cameras = client.get("/api/cameras").json()
         assert len(cameras) == 1
         assert cameras[0]["camera_id"] == "00"
@@ -122,7 +126,11 @@ def test_camera_video_setting_is_persisted_and_independent_of_names(
         assert client.get("/api/cameras").json()[0]["build_video"] is False
         response = client.patch("/api/cameras/00", json={"build_video": True})
         assert response.status_code == 200
-        assert response.json() == {"camera_id": "00", "name": "Yard", "build_video": True}
+        assert {key: response.json()[key] for key in ("camera_id", "name", "build_video")} == {
+            "camera_id": "00",
+            "name": "Yard",
+            "build_video": True,
+        }
         assert Store(settings.output).video_cameras() == {"00"}
         assert client.get("/api/cameras").json()[0]["build_video"] is True
         client.patch("/api/cameras/00", json={"name": None})

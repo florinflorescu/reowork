@@ -19,11 +19,23 @@ min_motion_area: 150
 movement_pixels: 12
 match_distance_ratio: 0.2
 watch_enabled: false
+setup_complete: false
 # Initial default; the saved web-app preference takes precedence after a toggle.
 analyze_videos: true
-# Daily cleanup keeps the last 48 hours of FTP pictures and analysis outputs.
-# Preserves Gmail downloads, original videos, masks, settings and credentials.
-retention_enabled: true
+# Cleanup is opt-in. Preserve original source media by default.
+# Analysis-artifact retention is independent of source picture deletion.
+retention_enabled: false
+retention_days: 2
+# IRREVERSIBLE: review /api/retention/preview before enabling source deletion.
+# The web API requires confirm_source_deletion:true to opt in.
+source_retention_enabled: false
+source_retention_days: 2
+# Total admitted analysis jobs (running plus queued), one model-owning worker.
+queue_capacity: 32
+watcher_max_pending: 1000
+watcher_max_retries: 3
+# Process recent pending pictures first without discarding older pictures.
+recent_image_priority: false
 # Localhost by default. LAN example: listen_host: 0.0.0.0
 # Set allowed_hosts to this computer's LAN IP/DNS names (no scheme or port).
 # ["*"] accepts any Host header; use only behind a trusted-network firewall.

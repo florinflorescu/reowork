@@ -6,14 +6,15 @@ No images are uploaded to a cloud service and there is no face recognition.
 
 ## Start
 
-Requires Python 3.11–3.14 (3.12 recommended), Node.js 20.19+ or 22.12+, and
+Source setup requires uv, Python 3.11–3.14 (3.12 recommended), Node.js 20.19+ or 22.12+, and
 **FFmpeg with libx264** on your PATH. On macOS: `brew install ffmpeg`.
+The prebuilt Windows package below does **not** require Node.js.
 
 From this repository:
 
 ```sh
 uv sync --extra dev --python 3.12
-cp config.example.yaml config.yaml
+test -f config.yaml || cp config.example.yaml config.yaml
 # Edit config.yaml: workspace points to your images/videos or FTP upload folder.
 cd web
 npm ci
@@ -22,7 +23,10 @@ cd ..
 uv run reowork --config config.yaml serve
 ```
 
-Open **http://127.0.0.1:8000**. The app creates the workspace/output directories.
+Open **http://127.0.0.1:8000**. In **Settings**, select the source folder on the
+server, then explicitly enable watching if desired. Originals and generated
+results are retained by default; configure cleanup only after reviewing its preview.
+The app creates the workspace/output directories.
 Alternatively, create a virtualenv and run `pip install -e '.[dev]'` instead of
 `uv sync`; use `reowork` in that environment instead of `uv run reowork`.
 
@@ -34,21 +38,83 @@ enterprise licensing terms before commercial distribution or deployment.
 
 ## Install or update on Windows
 
-On the Windows x64 destination, enable **OpenSSH Server** and allow SSH through its
-firewall on your trusted network. Install uv and FFmpeg (with libx264), for example
-in PowerShell:
+### Clean install: download, extract, double-click
+
+1. On GitHub, open a successful **Tests and Windows package** Actions run and
+   download the **reowork-windows** artifact (requires GitHub sign-in). Extract
+   the artifact wrapper, then extract **reowork-windows.zip** to a new regular
+   directory, for example `C:\Apps\Reo Work`. Do not run from inside a ZIP.
+2. Install uv and FFmpeg (with libx264) on the Windows x64 computer:
 
 ```powershell
 winget install --id astral-sh.uv --exact
 winget install --id Gyan.FFmpeg --exact
 ```
 
+3. Double-click **scripts\launch-windows.cmd**. On first launch it installs Python
+   3.12 and locked Python dependencies, creates `config.yaml` only if missing,
+   diagnoses prerequisites, then starts the app. Open **http://127.0.0.1:8000**.
+   Keep the console open; Ctrl+C stops the server. Subsequent launches reuse the
+   environment. Setup needs internet, disk space for PyTorch, and no administrator
+   privileges for the app itself. FFmpeg installation may need elevation.
+
+The launcher calls `powershell.exe -ExecutionPolicy Bypass` for this process only;
+it does not change your saved execution policy and never runs `npm.ps1`.
+Managed enterprise policies may still prohibit PowerShell; contact your administrator
+instead of weakening policy globally. Paths containing spaces are supported.
+Use regular directories: packaging/deployment rejects symlinks and junctions in
+application paths to avoid writing outside the chosen destination.
+
 The Windows scripts refresh the saved machine/user PATH, including when launched
 from an older terminal or SSH session. Node.js is not needed on Windows. Python
 and Python dependencies are installed by uv; internet access is required for setup.
 Setup also encodes a tiny H.264 MP4 to verify that FFmpeg/libx264 actually works,
 not just that an encoder is listed. Startup repeats this check and shows a warning
-if videos are unavailable (image analysis remains usable).
+if videos are unavailable (image analysis remains usable). Missing model weights
+are reported without downloading them during diagnostics. First analysis needs
+internet unless trusted local weights were provisioned beforehand.
+
+### Updates: preserve source media and application data
+
+Stop ReoWork first. Back up `config.yaml`, your configured output directory
+(normally `.reowork`, including SQLite history, masks and saved settings), OAuth
+credentials, and source media. Extract the new inner application ZIP into a
+**separate empty staging folder**, inspect it, then explicitly copy its allowlisted
+application files over the existing installation. Do not replace or delete
+`config.yaml`, `.reowork`, `.venv`, `local-config`, or your media workspace.
+The package contains none of those local files. Run:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Apps\Reo Work\scripts\install-windows.ps1"
+```
+
+Then double-click the launcher again. Installation synchronizes dependencies
+without rewriting existing configuration. Old unpackaged application files are
+not automatically deleted. If you deliberately installed optional CUDA wheels,
+rerun the installer with `-Cuda` after an update; lockfile synchronization may
+restore the default PyTorch build. For an automated transfer/update, use explicit
+`--update --install` below; there is no automatic destructive cleanup.
+
+### Build a package or deploy from a source checkout
+
+Build the frontend once on the packaging computer (Node.js required here only):
+
+```sh
+cd web && npm ci && npm run build && cd ..
+python3 scripts/deploy_windows.py --package reowork-windows.zip --skip-build
+```
+
+The output path must not already exist. This works without SSH. The allowlisted
+archive includes Python application source, the lockfile, example configuration,
+README, Windows scripts and **prebuilt web/dist**; `yolo26s.pt` is included only
+when present. No Node.js, private media, credentials, history or virtualenv is bundled.
+This is an application package, **not a fully offline Python/FFmpeg installer**.
+
+On Windows source checkouts, use `npm.cmd ci` and `npm.cmd run build` inside `web`
+(not the PowerShell `npm.ps1` shim), then run `scripts\launch-windows.cmd`.
+
+For SSH delivery, enable **OpenSSH Server** on Windows and allow SSH only through
+the trusted-network firewall. From the packaging checkout:
 
 From this Mac/Linux checkout, run:
 
@@ -88,8 +154,10 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\ReoWork\scripts\start
 
 Open **http://127.0.0.1:8000 on Windows**. The app defaults to local-only; the transfer
 does not enable LAN access or install an autostart service.
-The new `config.yaml` watches `ftp_folder` automatically; configure your FTP server
-separately to upload there, or change `workspace`. Gmail is disabled by default.
+New installations copy the example configuration unchanged: watching, original
+retention deletion, generated-output cleanup and Gmail are disabled by default.
+Select a server-local source folder in **Settings**, then deliberately enable
+watching. Configure your FTP server separately; ReoWork is not an FTP server.
 For Gmail, securely provision a Desktop-app OAuth client JSON outside the media
 workspace, configure the label and client-secret path in `config.yaml`, then run
 `uv run reowork --config config.yaml gmail-auth` from the installation directory.
@@ -97,6 +165,17 @@ Enable `gmail.enabled` after setup; set `process_existing` deliberately to avoid
 unexpectedly importing the entire labeled backlog.
 
 ### Windows video / FFmpeg troubleshooting
+
+Full diagnostics (does not instantiate YOLO or download weights):
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\diagnose-windows.ps1
+```
+
+If the environment/dependencies are missing or damaged, rerun the installer.
+If uv is missing, install it with WinGet and reopen the console. For a missing
+model, provision trusted weights and set the absolute `model` path in config.
+CPU operation is supported; a GPU is optional, not a startup prerequisite.
 
 Video analysis requires FFmpeg with the `libx264` encoder, and **Application
 settings → Analyze videos** must be enabled. If FFmpeg is not on the app's PATH,
@@ -197,14 +276,20 @@ codes so they remain readable in Windows terminals and redirected logs.
 
 ## Using the UI
 
-- The interface is mobile-first: camera activity appears before manual analysis,
-  with single-column cards and touch-sized category filters on phones. Use
-  **Library & settings** in the header to open media browsing, application
-  settings, Gmail status and recent analyses. The panel starts closed on phones
-  and open on desktop-width screens. Selecting a file or historical result closes
-  it on phones; selecting the first of two comparison images keeps it open.
-  Before/after images stack on narrow screens, and wider screens retain the
-  side-by-side layout.
+- **Cameras**, **History**, **Library** and **Settings** separate the main tasks.
+  The mobile layout keeps touch-sized controls and stacks before/after images.
+  Selection and navigation state are reflected in the URL for back/forward navigation.
+- **Settings → Source folder** browses absolute folders on the **server computer**
+  through `/api/source-folders`, not files on the browser's phone/laptop.
+  Applying the folder updates `workspace_path`/`watch_enabled` through `PATCH /api/config`;
+  source switching does not move or delete media. Resolve queued/running work
+  before switching sources. Source paths and optional camera folder overrides must
+  remain within the configured workspace where applicable. Connecting a new source
+  disables source-retention deletion so it cannot inherit an old deletion policy.
+- Health/status shows compute/model, FFmpeg, watcher, queue and recent errors.
+  Profiles **fast**, **balanced** and **quality** trade speed for inference detail;
+  they are starting points, not accuracy guarantees. Existing explicit settings
+  remain important: inspect the chosen profile before applying it.
 - **Camera masks:** use **Mask** beside an NVR image in the library, **Edit mask**
   on a dashboard card, or **Edit camera mask** in the image viewer. The editor
   overlays the original image with red exclusion zones. Choose Paint or Erase,
@@ -212,7 +297,7 @@ codes so they remain readable in Windows terminals and redirected logs.
   drawing surface on phones. Undo/redo retains up to 10 drawing steps; Clear
   drawing only clears the draft. Save mask commits it. Cancel leaves the saved
   mask unchanged and warns about unsaved edits. Delete mask removes it entirely.
-  Existing masks reload for editing. **Library & settings → Camera masks** also
+  Existing masks reload for editing. **Settings → Camera masks** also
   lists known cameras and lets you edit or delete their masks.
   A mask is shared by **camera ID across all folders**, not by dashboard card.
   Supported IDs are 1–64 letters, numbers or hyphens in
@@ -313,8 +398,8 @@ codes so they remain readable in Windows terminals and redirected logs.
   **Recent analyses** loads lightweight job metadata through
   `/api/jobs?summary=true`; the full `/api/jobs/<id>` result is fetched only when
   selected. The existing `/api/jobs` response remains available for compatibility.
-  Library file/history polling pauses when **Library & settings** is closed,
-  and slow polling requests finish before another is scheduled.
+  Hidden/inactive views pause polling; slow polling requests finish before another
+  is scheduled.
 - Under **Application settings**, turn **Analyze videos** off to exclude videos
   from FTP watching, Gmail import and manual analysis. The switch takes effect
   immediately and is saved in the output SQLite database across restarts and
@@ -327,7 +412,7 @@ codes so they remain readable in Windows terminals and redirected logs.
   videos are enabled again, without reanalyzing their completed image attachments.
   FTP videos skipped while disabled require a new file change or manual selection
   after re-enabling; the watcher does not backfill old videos.
-- Browse folders and subfolders using **Library & settings** and breadcrumbs. The listing
+- Browse folders and subfolders using **Library** and breadcrumbs. The listing
   refreshes automatically. Select an image to see labels, confidence and boxes.
 - Select a video to queue processing. Progress appears while frames are analyzed;
   the result is an H.264 MP4 with boxes, per-clip track IDs and trails, plus a track
@@ -498,15 +583,30 @@ failed and can be resubmitted.
 
 ### Daily retention cleanup
 
-**Automatic cleanup is enabled by default and permanently deletes files.**
+**Original media deletion and generated-output cleanup are disabled by default.**
+This intentionally changes earlier versions, whose single retention switch could
+delete FTP originals automatically. Existing `config.yaml` is never rewritten:
+review any previously enabled retention settings when updating.
+
+`retention_enabled` controls generated analysis output/history cleanup.
+`source_retention_enabled` separately permits eligible source-original deletion.
+`retention_days` and `source_retention_days` configure their independent age limits
+(each initially 2 days). Enabling output cleanup alone does **not** authorize
+deleting originals. In Settings, preview candidates and explicitly confirm before
+enabling source deletion. Back up originals outside the workspace first.
+Preview is not a guarantee that files will remain unchanged before cleanup runs.
+
+When explicitly enabled,
 While the server or a watch command is running, it runs once per local calendar
 day just after midnight. Startup catches up if cleanup has not run that day.
-It keeps the most recent **48 hours**, not two dated folder names:
+it applies the configured age limits, not dated folder names:
 
-- FTP pictures are aged by file modification time, not the camera's filename
-  clock. Pictures strictly older than 48 hours are deleted; empty parent folders
+- Eligible FTP pictures are aged by file modification time, not the camera's filename
+  clock. With source deletion enabled, pictures strictly older than `source_retention_days`
+  are deleted; empty parent folders
   are removed without deleting the workspace itself.
-- Completed or failed non-Gmail analyses older than 48 hours (job creation time)
+- With output cleanup enabled, completed or failed non-Gmail analyses older than
+  `retention_days` (job creation time)
   lose their generated JPEGs, JSON, MP4s, history rows and detection/change rows.
   Their events disappear from the dashboard. Old unreferenced shared annotations
   and old snapshot detection-cache entries are also pruned.
@@ -519,8 +619,10 @@ It keeps the most recent **48 hours**, not two dated folder names:
   are left alone. Failures are logged and retried; cleanup status/errors are
   exposed in `/api/config` and the settings panel on page reload.
 
-Set `retention_enabled: false` in `config.yaml` and restart to disable automatic
-cleanup. Keep backups elsewhere if footage must survive this retention period.
+Set **both** `retention_enabled: false` and `source_retention_enabled: false`
+to disable both cleanup policies. YAML changes require a restart; Settings changes
+are saved as application settings. Keep backups elsewhere if footage must survive
+an explicitly enabled retention period.
 SQLite reuses freed database pages; its file does not necessarily shrink after
 old rows are deleted.
 
@@ -531,7 +633,7 @@ supported as described above. Do not expose it through a
 public reverse proxy without adding authentication. Run one process/worker per
 output directory: the model and video jobs use a single worker to isolate tracker
 state. Both API and watcher share it. Large clips can take time and consume disk;
-there is no job cancellation yet.
+queued/running jobs can be cancelled through the job controls.
 
 ## CLI and development
 
@@ -571,5 +673,37 @@ REOWORK_TEST_COURTYARD="$PWD/ftp_folder/p1.jpg" \
 uv run pytest -q tests/test_model.py
 ```
 
-Later scope: zones/masks, alerts, cross-clip tracking, retention controls and
-authenticated remote access.
+### CI coverage versus real hardware validation
+
+GitHub Actions runs Python lint/tests and frontend lint/tests/build on Linux,
+macOS and Windows. Windows adds PowerShell syntax/parameter checks, paths with
+spaces, unprivileged junction rejection, launcher preservation of existing config,
+bundled UTC/Europe-Bucharest timezone data without system IANA files,
+and real HTTP readiness with an injected dummy detector. CI creates the Windows
+app artifact with prebuilt frontend. It uses CPU PyTorch; **it does not validate
+CUDA, NVENC, real YOLO accuracy or unattended hardware reliability**.
+
+On the intended Windows GPU machine, validate separately:
+
+1. Run `nvidia-smi`; record driver, GPU and compute capability. Confirm sufficient
+   VRAM and a driver compatible with the selected PyTorch CUDA build.
+2. Explicitly run `install-windows.ps1 -Cuda` (large optional download). Confirm
+   `torch.cuda.is_available()` and the reported device, then analyze representative
+   daytime/nighttime images and a real clip with trusted local weights. Record
+   timings, peak memory, misses and false positives for each profile.
+   The installer selects CUDA 13.0 wheels for current GPUs and a pinned CUDA 12.6
+   PyTorch/torchvision pair for Pascal/Volta (compute capability 6.x/7.0).
+   `-CudaIndexUrl` permits an explicitly chosen compatible wheel index. Wheel
+   availability, driver support and actual inference must be verified on your
+   machine; these optional combinations are not exercised by CI.
+3. Run the FFmpeg diagnostic for CPU libx264. For **NVENC**, check
+   `ffmpeg -encoders` for `h264_nvenc` and actually encode a sample on that machine;
+   encoder listing alone is insufficient. Test the configured NVENC path and its
+   CPU fallback with video playback, seeking and output dimensions. Installing
+   CUDA PyTorch does not install FFmpeg or prove NVENC works.
+4. Start via the `.cmd` launcher from a path with spaces, test trusted LAN access
+   only if configured, restart, and verify config/history/masks/source files persist.
+   Test watcher reconnects, source switching, queue cancellation and long-running
+   processing; preview retention on disposable copies before enabling deletion.
+
+Later scope: alerts, cross-clip tracking and authenticated remote access.

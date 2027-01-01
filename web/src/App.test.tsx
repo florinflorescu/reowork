@@ -1,6 +1,11 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render as renderView, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
+
+function render(ui: React.ReactNode, tab = "library") {
+  window.history.replaceState(null, "", `/?tab=${tab}`);
+  return renderView(ui);
+}
 
 function response(data: unknown, status = 200) {
   return Promise.resolve(new Response(JSON.stringify(data), {
@@ -55,6 +60,8 @@ vi.mock("./MaskEditor", () => ({
 }));
 
 beforeEach(() => {
+  window.history.replaceState(null, "", "/");
+  localStorage.clear();
   vi.stubGlobal("fetch", mockFetch);
   vi.stubGlobal("matchMedia", vi.fn(() => ({
     matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn(),
@@ -78,23 +85,23 @@ beforeEach(() => {
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); mockFetch.mockReset(); });
 
 describe("media workspace", () => {
-  it("does not fetch or poll library reports and files while the library is closed", async () => {
+  it("fetches only the active destination and stops library polling when navigating away", async () => {
     vi.useFakeTimers();
     vi.stubGlobal("matchMedia", vi.fn(() => ({
       matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn(),
     })));
-    render(<App />);
+    render(<App />, "cameras");
     await act(async () => {});
     const libraryCalls = () => mockFetch.mock.calls.filter(([input]) =>
       String(input).startsWith("/api/tree") || String(input).startsWith("/api/jobs?"));
     expect(libraryCalls()).toHaveLength(0);
-    fireEvent.click(screen.getByRole("button", { name: "Library & settings" }));
+    fireEvent.click(screen.getByRole("button", { name: "Library" }));
     await act(async () => {});
-    expect(libraryCalls()).toHaveLength(2);
-    expect(mockFetch).toHaveBeenCalledWith("/api/jobs?summary=true", expect.anything());
-    fireEvent.click(screen.getByRole("button", { name: "Close library" }));
+    expect(libraryCalls()).toHaveLength(1);
+    expect(mockFetch.mock.calls.some(([url]) => url === "/api/jobs?summary=true")).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Cameras" }));
     await act(async () => { await vi.advanceTimersByTimeAsync(20000); });
-    expect(libraryCalls()).toHaveLength(2);
+    expect(libraryCalls()).toHaveLength(1);
   });
 
   it("loads a full saved report only when its lightweight recent-history entry is selected", async () => {
@@ -109,7 +116,7 @@ describe("media workspace", () => {
       if (String(input) === "/api/jobs/investigation") return response(investigationJob);
       return original(input, options);
     });
-    render(<App />);
+    render(<App />, "history");
     const entry = await screen.findByRole("button", { name: new RegExp(snapshots[2]) });
     expect(mockFetch.mock.calls.some(([input]) => input === "/api/jobs/investigation")).toBe(false);
     fireEvent.click(entry);
@@ -131,7 +138,7 @@ describe("media workspace", () => {
       if (String(input) === "/api/jobs/expired") return response({ detail: "Analysis expired" }, 404);
       return original(input, options);
     });
-    render(<App />);
+    render(<App />, "history");
     const entry = await screen.findByRole("button", { name: new RegExp(snapshots[2]) });
     fireEvent.click(entry);
     expect(await screen.findByRole("alert")).toHaveTextContent("Analysis expired");
@@ -155,7 +162,7 @@ describe("media workspace", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(20000); });
     const requests = mockFetch.mock.calls.filter(([input]) =>
       String(input).startsWith("/api/tree") || input === "/api/jobs?summary=true");
-    expect(requests).toHaveLength(2);
+    expect(requests).toHaveLength(1);
     view.unmount();
     expect(requests.every(([, options]) => options?.signal?.aborted)).toBe(true);
   });
@@ -193,7 +200,7 @@ describe("media workspace", () => {
       if (url === "/api/jobs/investigation") return response(investigationJob);
       return original(input, options);
     });
-    render(<App />);
+    render(<App />, "cameras");
     fireEvent.click(await screen.findByRole("button", { name: "All analyses for Yard" }));
     expect(screen.getByRole("combobox", { name: "Camera" })).toHaveValue("00");
     fireEvent.click(await screen.findByRole("button", {
@@ -204,8 +211,9 @@ describe("media workspace", () => {
     const viewer = screen.getByRole("heading", { name: snapshots[2] }).closest(".viewer")!;
     const scroll = vi.fn();
     Object.defineProperty(viewer, "scrollIntoView", { value: scroll });
-    fireEvent.click(screen.getByRole("button", { name: "All analyses for Yard" }));
-    const saved = screen.getByRole("button", {
+    fireEvent.click(screen.getByRole("button", { name: "Cameras" }));
+    fireEvent.click(await screen.findByRole("button", { name: "All analyses for Yard" }));
+    const saved = await screen.findByRole("button", {
       name: "Open image analysis at 2026-10-30 11:26:00 (completed)",
     });
     await waitFor(() => expect(saved).not.toBeDisabled());
@@ -256,7 +264,8 @@ describe("media workspace", () => {
       }
       return original(input, options);
     });
-    render(<App />);
+    render(<App />, "cameras");
+    fireEvent.click(await screen.findByLabelText("Actions for Yard"));
     const checkbox = await screen.findByRole("checkbox", { name: "Build snapshot videos for Yard" });
     fireEvent.click(checkbox);
     await waitFor(() => expect(checkbox).toBeChecked());
@@ -279,7 +288,8 @@ describe("media workspace", () => {
       }
       return original(input, options);
     });
-    render(<App />);
+    render(<App />, "cameras");
+    fireEvent.click(await screen.findByLabelText("Actions for Camera 00"));
     fireEvent.click(await screen.findByRole("button", { name: "Rename Camera 00" }));
     fireEvent.change(screen.getByLabelText("Friendly name"), { target: { value: "Front yard" } });
     fireEvent.click(screen.getByRole("button", { name: "Save name" }));
@@ -311,6 +321,12 @@ describe("media workspace", () => {
     expect(screen.queryByRole("heading", { name: "Before" })).not.toBeInTheDocument();
     expect(screen.getByAltText("Analysis with object annotations"))
       .toHaveAttribute("src", "/api/jobs/investigation/artifacts/lookback-0");
+    expect(screen.getByRole("button", { name: "Previous snapshot" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Next snapshot" }));
+    expect(new URLSearchParams(window.location.search).get("snapshot")).toBe(snapshots[1]);
+    fireEvent.keyDown(window, { key: "ArrowLeft" });
+    expect(screen.getByAltText("Analysis with object annotations"))
+      .toHaveAttribute("src", "/api/jobs/investigation/artifacts/lookback-0");
     expect(mockFetch.mock.calls.filter(([url]) => url === "/api/analyze/image")).toHaveLength(1);
   });
 
@@ -323,7 +339,7 @@ describe("media workspace", () => {
         detections: [{ label: "person", count: 1 }], artifact: "lookback-1",
       }]) : String(input) === "/api/jobs/investigation" ? response(investigationJob)
       : original(input, options));
-    render(<App />);
+    render(<App />, "cameras");
     fireEvent.click(await screen.findByRole("button", { name: /Open camera 00 detection/ }));
     await screen.findByRole("heading", { name: /Past 2 minutes/ });
     expect(screen.getByRole("button", { name: /^2026-10-30 11:24:30/ }))
@@ -361,7 +377,8 @@ describe("media workspace", () => {
         captured_at: "20261029080020", created_at: "2026-10-29T06:00:25Z",
         detections: [{ label: "person", count: 1 }],
       }]) : original(input, options));
-    render(<App />);
+    render(<App />, "cameras");
+    fireEvent.click(await screen.findByLabelText("Actions for Camera 00"));
     fireEvent.click(await screen.findByRole("button", { name: "Edit mask for camera 00" }));
     expect(screen.getByRole("dialog")).toHaveTextContent(`Editing 00: ${source}`);
     fireEvent.click(screen.getByRole("button", { name: "Cancel editor" }));
@@ -373,7 +390,7 @@ describe("media workspace", () => {
     const original = mockFetch.getMockImplementation()!;
     mockFetch.mockImplementation((input, options) => String(input) === "/api/cameras"
       ? response({ detail: "Mask status unavailable" }, 500) : original(input, options));
-    render(<App />);
+    render(<App />, "cameras");
     expect(await screen.findByRole("alert")).toHaveTextContent("Mask status unavailable");
   });
 
@@ -381,20 +398,20 @@ describe("media workspace", () => {
     vi.stubGlobal("matchMedia", vi.fn(() => ({
       matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn(),
     })));
-    render(<App />);
-    const library = screen.getByRole("button", { name: "Library & settings" });
-    expect(library).toHaveAttribute("aria-expanded", "false");
-    expect(screen.queryByRole("complementary")).not.toBeInTheDocument();
+    render(<App />, "cameras");
+    const library = screen.getByRole("button", { name: "Library" });
+    expect(library).not.toHaveAttribute("aria-current");
+    expect(screen.queryByRole("region", { name: "Media library" })).not.toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Latest detections" })).toBeVisible();
     fireEvent.click(library);
-    expect(screen.getByRole("complementary")).toBeVisible();
-    expect(library).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("region", { name: "Media library" })).toBeVisible();
+    expect(library).toHaveAttribute("aria-current", "page");
     fireEvent.click(await screen.findByTitle("before.jpg"));
     await waitFor(() => expect(mockFetch).toHaveBeenCalledWith(
       "/api/analyze/image", expect.anything(),
     ));
-    expect(library).toHaveAttribute("aria-expanded", "false");
-    expect(screen.queryByRole("complementary")).not.toBeInTheDocument();
+    expect(library).not.toHaveAttribute("aria-current");
+    expect(screen.queryByRole("region", { name: "Media library" })).not.toBeInTheDocument();
   });
 
   it("keeps the phone library open for folders and the first comparison image", async () => {
@@ -403,15 +420,14 @@ describe("media workspace", () => {
     })));
     render(<App />);
     fireEvent.click(screen.getByRole("button", { name: "Compare images" }));
-    fireEvent.click(screen.getByRole("button", { name: "Library & settings" }));
     fireEvent.click(await screen.findByTitle("camera"));
     fireEvent.click(await screen.findByTitle("before.jpg"));
-    expect(screen.getByRole("complementary")).toBeVisible();
+    expect(screen.getByRole("region", { name: "Media library" })).toBeVisible();
     fireEvent.click(screen.getByTitle("after.jpg"));
     await waitFor(() => expect(mockFetch).toHaveBeenCalledWith(
       "/api/analyze/compare", expect.anything(),
     ));
-    expect(screen.queryByRole("complementary")).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Media library" })).not.toBeInTheDocument();
   });
 
   it("brings the phone library into view when opened from the manual-analysis hint", () => {
@@ -420,24 +436,24 @@ describe("media workspace", () => {
     })));
     const scrollTo = vi.fn();
     vi.stubGlobal("scrollTo", scrollTo);
-    render(<App />);
+    render(<App />, "cameras");
     fireEvent.click(screen.getByRole("button", { name: "open the media library" }));
-    expect(screen.getByRole("complementary")).toBeVisible();
+    expect(screen.getByRole("region", { name: "Media library" })).toBeVisible();
     expect(scrollTo).toHaveBeenCalledWith({ top: 0, behavior: "smooth" });
   });
 
-  it("updates the library when crossing the desktop breakpoint and removes the listener", () => {
+  it("preserves the selected destination when crossing the desktop breakpoint", () => {
     const desktop = { matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() };
     vi.stubGlobal("matchMedia", vi.fn(() => desktop));
     const { unmount } = render(<App />);
     const listener = desktop.addEventListener.mock.calls[0][1];
-    expect(screen.queryByRole("complementary")).not.toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Media library" })).toBeVisible();
     desktop.matches = true;
     act(() => listener());
-    expect(screen.getByRole("complementary")).toBeVisible();
+    expect(screen.getByRole("region", { name: "Media library" })).toBeVisible();
     desktop.matches = false;
     act(() => listener());
-    expect(screen.queryByRole("complementary")).not.toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Media library" })).toBeVisible();
     unmount();
     expect(desktop.removeEventListener).toHaveBeenCalledWith("change", listener);
   });
@@ -446,7 +462,7 @@ describe("media workspace", () => {
     render(<App />);
     fireEvent.click(await screen.findByTitle("camera"));
     await waitFor(() => expect(mockFetch).toHaveBeenCalledWith(
-      "/api/tree?path=camera", expect.anything(),
+      "/api/tree?path=camera&search=&sort=name&limit=100", expect.anything(),
     ));
     fireEvent.click(await screen.findByTitle("before.jpg"));
     await waitFor(() => expect(mockFetch).toHaveBeenCalledWith(
@@ -498,11 +514,11 @@ describe("media workspace", () => {
       });
       return original(input, options);
     });
-    render(<App />);
+    render(<App />, "cameras");
     fireEvent.click(await screen.findByRole("button", { name: /Open camera 00 detection/ }));
     expect(await screen.findByRole("heading", { name: "NVR_00_20261029080020.jpg" }))
       .toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Before" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Before / after comparison" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /Open JSON/ }))
       .toHaveAttribute("href", "/api/jobs/camera-event/artifacts/json");
     expect(mockFetch.mock.calls.some(([url]) => String(url).includes("/analyze/"))).toBe(false);
@@ -527,7 +543,7 @@ describe("media workspace", () => {
       String(input) === "/api/config" && options?.method === "PATCH"
         ? response({ analyze_videos: false })
         : original(input, options));
-    render(<App />);
+    render(<App />, "settings");
     const toggle = await screen.findByRole("switch", { name: "Analyze videos" });
     await waitFor(() => expect(toggle).toBeEnabled());
     fireEvent.click(toggle);
@@ -537,6 +553,8 @@ describe("media workspace", () => {
       }),
     ));
     await waitFor(() => expect(toggle).not.toBeChecked());
+    fireEvent.click(screen.getByRole("button", { name: "Library" }));
+    await screen.findByTitle("clip.mp4");
     expect(screen.getByTitle("clip.mp4")).toBeDisabled();
     fireEvent.click(screen.getByTitle("before.jpg"));
     await waitFor(() => expect(mockFetch).toHaveBeenCalledWith(
@@ -549,11 +567,13 @@ describe("media workspace", () => {
     mockFetch.mockImplementation((input, options) => String(input) === "/api/config"
       ? response({ workspace: "test", watch_enabled: false, analyze_videos: false })
       : original(input, options));
-    render(<App />);
+    render(<App />, "settings");
     await waitFor(() => expect(
       screen.getByRole("switch", { name: "Analyze videos" }),
     ).toBeEnabled());
     expect(screen.getByRole("switch", { name: "Analyze videos" })).not.toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: "Library" }));
+    await screen.findByTitle("clip.mp4");
     expect(screen.getByTitle("clip.mp4")).toBeDisabled();
   });
 
@@ -563,12 +583,14 @@ describe("media workspace", () => {
       String(input) === "/api/config" && options?.method === "PATCH"
         ? response({ detail: "Settings could not be saved" }, 500)
         : original(input, options));
-    render(<App />);
+    render(<App />, "settings");
     const toggle = screen.getByRole("switch", { name: "Analyze videos" });
     await waitFor(() => expect(toggle).toBeEnabled());
     fireEvent.click(toggle);
     expect(await screen.findByRole("alert")).toHaveTextContent("Settings could not be saved");
     expect(toggle).toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: "Library" }));
+    await screen.findByTitle("clip.mp4");
     expect(screen.getByTitle("clip.mp4")).toBeEnabled();
   });
 });

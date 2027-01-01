@@ -108,6 +108,7 @@ def test_startup_skips_expired_pictures_reference_invalid_captures_and_aliases(
     settings, service, images, caplog
 ):
     settings.retention_enabled = True
+    settings.source_retention_enabled = True
     expired = snapshot(settings, images[0], 9)
     modified = time.time() - 49 * 3600
     os.utime(expired, (modified, modified))

@@ -56,7 +56,15 @@ class Settings(BaseModel):
     match_distance_ratio: float = Field(default=0.2, gt=0, le=1)
     watch_enabled: bool = False
     analyze_videos: bool = True
-    retention_enabled: bool = True
+    setup_complete: bool = False
+    retention_enabled: bool = False
+    source_retention_enabled: bool = False
+    retention_days: int = Field(default=2, ge=1, le=3650)
+    source_retention_days: int = Field(default=2, ge=1, le=3650)
+    queue_capacity: int = Field(default=32, ge=1, le=1000)
+    recent_image_priority: bool = False
+    watcher_max_pending: int = Field(default=1000, ge=1, le=10000)
+    watcher_max_retries: int = Field(default=3, ge=0, le=10)
     listen_host: str = "127.0.0.1"
     allowed_hosts: list[str] = Field(default_factory=list)
     gmail: GmailSettings = Field(default_factory=GmailSettings)
@@ -83,6 +91,8 @@ class Settings(BaseModel):
     def validate_paths(self):
         self.workspace = self.workspace.expanduser().resolve()
         self.output = self.output.expanduser().resolve()
+        if self.workspace in {Path(self.workspace.anchor), Path.home().resolve()}:
+            raise ValueError("workspace must not be a filesystem root or home directory")
         if self.workspace == self.output or self.workspace.is_relative_to(self.output):
             raise ValueError("output must not equal or contain the workspace")
         if self.reference_mode == "fixed" and self.reference_image is None:
@@ -131,3 +141,16 @@ def load_settings(path: Path | None = None) -> Settings:
                 candidate if candidate.is_absolute() else selected.resolve().parent / candidate
             )
     return Settings.model_validate(data)
+
+
+def validate_source(settings: Settings, value: str | Path) -> Path:
+    path = Path(value).expanduser().resolve()
+    if path in {Path(path.anchor), Path.home().resolve()}:
+        raise ValueError("source must not be a filesystem root or home directory")
+    Settings.model_validate({**settings.model_dump(), "workspace": path})
+    if not path.is_dir() or not os.access(path, os.R_OK | os.X_OK):
+        raise ValueError("source folder must exist and be readable")
+    # Opening the directory catches unavailable network mounts and permission failures.
+    with os.scandir(path):
+        pass
+    return path
